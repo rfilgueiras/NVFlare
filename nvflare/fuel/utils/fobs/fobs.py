@@ -25,7 +25,7 @@ import msgpack
 
 from nvflare.fuel.utils.class_loader import get_class_name, load_class
 from nvflare.fuel.utils.fobs.builtin_decomposers import BUILTIN_DECOMPOSERS, BUILTIN_TYPES
-from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumType
+from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumRef, DatumType
 from nvflare.fuel.utils.fobs.decomposer import (
     DataClassDecomposer,
     Decomposer,
@@ -126,10 +126,11 @@ def register(decomposer: Union[Decomposer, Type[Decomposer]]) -> None:
 
 
 class Packer:
-    def __init__(self, manager: DatumManager):
+    def __init__(self, manager: DatumManager, externalize: bool = True):
         self.manager = manager
-        self.externalizer = Externalizer(manager) if manager else None
+        self.externalizer = Externalizer(manager) if (manager and externalize) else None
         self.internalizer = Internalizer(manager) if manager else None
+        self.saw_datum_ref = False
         self.enum_decomposer_name = get_class_name(EnumTypeDecomposer)
         self.data_decomposer_name = get_class_name(DataClassDecomposer)
 
@@ -137,6 +138,9 @@ class Packer:
 
         if type(obj) in MSGPACK_TYPES:
             return obj
+
+        if self.externalizer is None and isinstance(obj, Datum):
+            raise ValueError("Datum requires an explicit DatumManager for serialization")
 
         type_name = get_class_name(obj.__class__)
         decomposer = _decomposers.get(type_name)
@@ -227,11 +231,13 @@ class Packer:
                     decomposer = _decomposers[type_name]
 
         data = obj[FOBS_DATA]
-        if self.internalizer and self.manager.datums:
+        if self.internalizer and (self.manager.datums or self.saw_datum_ref):
             data = self.internalizer.internalize(data)
 
         result = decomposer.recompose(data, self.manager)
-        if isinstance(result, Datum):
+        if isinstance(result, DatumRef):
+            self.saw_datum_ref = True
+        elif isinstance(result, Datum):
             datum_type = getattr(result, "datum_type", None)
             if datum_type is DatumType.FILE:
                 # Only a file section can supply a receiver-local path. A custom
@@ -404,9 +410,10 @@ def serialize(obj: Any, manager: DatumManager = None, **kwargs) -> bytes:
         Serialized data
     """
     _register_decomposers()
+    externalize = manager is not None
     if manager is None:
         manager = DatumManager()
-    packer = Packer(manager)
+    packer = Packer(manager, externalize=externalize)
     try:
         result = msgpack.packb(obj, default=packer.pack, strict_types=True, **kwargs)
     except ValueError as ex:
@@ -459,6 +466,7 @@ def deserialize(data: bytes, manager: DatumManager = None, **kwargs) -> Any:
         manager = DatumManager()
     packer = Packer(manager)
     result = msgpack.unpackb(data, strict_map_key=False, object_hook=packer.unpack, **kwargs)
+    manager._saw_datum_ref = packer.saw_datum_ref
     manager.post_process()
     return result
 

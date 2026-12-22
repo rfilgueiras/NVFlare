@@ -157,21 +157,30 @@ class Externalizer:
         """
         if not self.manager:
             return target
-        return self._externalize(target, set(), {})
+        return self._externalize(target, set(), {})[0]
 
     def _externalize(self, target: Any, visited: set, memo: dict):
-        if isinstance(target, dict):
-            obj_id = id(target)
-            if obj_id in memo:
-                return memo[obj_id]
-            if obj_id in visited:
-                return target
-            visited.add(obj_id)
-            try:
-                new_attrs = self._externalize_instance_attrs(target, visited, memo)
-                new_target = None
+        if not isinstance(target, (dict, list)):
+            return self.manager.externalize(target), False
+
+        obj_id = id(target)
+        if obj_id in memo:
+            return memo[obj_id], False
+        if obj_id in visited:
+            return target, True
+
+        visited.add(obj_id)
+        hit_cycle = False
+        try:
+            new_attrs, attr_cycle = self._externalize_instance_attrs(target, visited, memo)
+            hit_cycle = hit_cycle or attr_cycle
+            is_dict = isinstance(target, dict)
+            new_target = None
+
+            if is_dict:
                 for k, v in target.items():
-                    new_v = self._externalize(v, visited, memo)
+                    new_v, child_cycle = self._externalize(v, visited, memo)
+                    hit_cycle = hit_cycle or child_cycle
                     if new_v is not v and new_target is None:
                         new_target = new_empty_container(type(target))
                         for pk, pv in target.items():
@@ -180,71 +189,52 @@ class Externalizer:
                             new_target[pk] = pv
                     if new_target is not None:
                         new_target[k] = new_v
-                if new_target is None:
-                    if new_attrs is None:
-                        result = target
-                    else:
-                        new_target = new_empty_container(type(target))
-                        new_target.update(target)
-                        for name, value in new_attrs.items():
-                            setattr(new_target, name, value)
-                        result = new_target
-                else:
-                    self._apply_instance_attrs(target, new_target, new_attrs)
-                    result = new_target
-                memo[obj_id] = result
-                return result
-            finally:
-                visited.discard(obj_id)
-        elif isinstance(target, list):
-            # Note: tuple is not supported since it is immutable.
-            obj_id = id(target)
-            if obj_id in memo:
-                return memo[obj_id]
-            if obj_id in visited:
-                return target
-            visited.add(obj_id)
-            try:
-                new_attrs = self._externalize_instance_attrs(target, visited, memo)
-                new_target = None
+            else:
                 for i, v in enumerate(target):
-                    new_v = self._externalize(v, visited, memo)
+                    new_v, child_cycle = self._externalize(v, visited, memo)
+                    hit_cycle = hit_cycle or child_cycle
                     if new_v is not v and new_target is None:
                         new_target = new_empty_container(type(target))
                         new_target.extend(target[:i])
                     if new_target is not None:
                         new_target.append(new_v)
-                if new_target is None:
-                    if new_attrs is None:
-                        result = target
-                    else:
-                        new_target = new_empty_container(type(target))
-                        new_target.extend(target)
-                        for name, value in new_attrs.items():
-                            setattr(new_target, name, value)
-                        result = new_target
+
+            if new_target is None:
+                if new_attrs is None:
+                    result = target
                 else:
-                    self._apply_instance_attrs(target, new_target, new_attrs)
+                    new_target = new_empty_container(type(target))
+                    if is_dict:
+                        new_target.update(target)
+                    else:
+                        new_target.extend(target)
+                    for name, value in new_attrs.items():
+                        setattr(new_target, name, value)
                     result = new_target
+            else:
+                self._apply_instance_attrs(target, new_target, new_attrs)
+                result = new_target
+
+            if not hit_cycle:
                 memo[obj_id] = result
-                return result
-            finally:
-                visited.discard(obj_id)
-        else:
-            return self.manager.externalize(target)
+            return result, hit_cycle
+        finally:
+            visited.discard(obj_id)
 
     def _externalize_instance_attrs(self, source: Any, visited: set, memo: dict):
         if type(source) in (dict, list) or not hasattr(source, "__dict__"):
-            return None
+            return None, False
 
         changed = None
+        hit_cycle = False
         for name, value in vars(source).items():
-            new_value = self._externalize(value, visited, memo)
+            new_value, attr_cycle = self._externalize(value, visited, memo)
+            hit_cycle = hit_cycle or attr_cycle
             if new_value is not value:
                 if changed is None:
                     changed = dict(vars(source))
                 changed[name] = new_value
-        return changed
+        return changed, hit_cycle
 
     @staticmethod
     def _apply_instance_attrs(source: Any, target: Any, new_attrs: Optional[dict]):
@@ -267,7 +257,7 @@ class Internalizer:
 
     def internalize(self, target) -> Any:
         """Recursively go through object tree (dict or list) and internalize leaf nodes."""
-        if not self.manager or not self.manager.datums:
+        if not self.manager:
             return target
         return self._internalize(target, set())
 

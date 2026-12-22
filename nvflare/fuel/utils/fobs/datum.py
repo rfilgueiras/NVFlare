@@ -15,6 +15,8 @@ import uuid
 from enum import Enum
 from typing import Any, Callable, Dict, Union
 
+from nvflare.security.logging import secure_format_exception
+
 TEN_MEGA = 10 * 1024 * 1024
 MIN_THRESHOLD = 1024
 
@@ -84,6 +86,7 @@ class DatumManager:
         self.threshold = threshold
         self.datums: Dict[str, Datum] = {}
         self._referenced_datum_ids = set()
+        self._saw_datum_ref = False
         # Keep each original datum alive while tracking its per-message ID.
         self._external_datum_ids: Dict[int, tuple[Datum, str]] = {}
         self.fobs_ctx = fobs_ctx
@@ -168,7 +171,7 @@ class DatumManager:
             try:
                 cb(self, **cb_kwargs)
             except Exception as ex:
-                self.set_error(f"exception from post_cb {cb.__name__}: {type(ex)}: {ex}")
+                self.set_error(f"exception from post_cb {cb.__name__}: {secure_format_exception(ex)}")
 
     def get_datums(self):
         return self.datums

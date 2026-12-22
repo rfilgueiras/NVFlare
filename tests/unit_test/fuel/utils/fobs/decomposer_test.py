@@ -21,6 +21,7 @@ from nvflare.apis.dxo import DXO, DataKind
 from nvflare.apis.shareable import Shareable, make_copy
 from nvflare.app_common.abstract.fl_model import FLModel, ParamsType
 from nvflare.fuel.utils import fobs
+from nvflare.fuel.utils.fobs import lobs
 from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumRef
 from nvflare.fuel.utils.fobs.decomposer import DictDecomposer, Externalizer, Internalizer, new_empty_container
 
@@ -299,20 +300,66 @@ class TestDecomposers:
         assert isinstance(ext_items.extra_blob, DatumRef)
         assert items.extra_blob == blob
 
-    def test_serialize_and_deserialize_default_manager_none(self):
-        raw = fobs.serialize({"k": [1, 2, 3]})
-        assert fobs.deserialize(raw) == {"k": [1, 2, 3]}
+    def test_externalizer_does_not_cache_cyclic_back_edge_nodes_in_memo(self):
+        big = b"z" * 2048
+        x = {"blob": big}
+        y = {"back": x}
+        x["y"] = y
+        root = {"a": x, "b": y}
 
-    def test_datum_manager_post_process_preserves_exception_message(self):
+        out = Externalizer(DatumManager(1024)).externalize(root)
+
+        assert isinstance(out["a"]["blob"], DatumRef)
+        assert isinstance(out["b"]["back"]["blob"], DatumRef)
+        assert x["blob"] == big
+
+    def test_serialize_and_deserialize_default_manager_none(self, isolated_fobs):
+        big = b"A" * (10 * 1024 * 1024)
+        raw = fobs.serialize(Shareable({"big": big}))
+        assert len(raw) >= len(big)
+        restored = fobs.deserialize(raw)
+        assert restored["big"] == big
+
+        with pytest.raises(RuntimeError, match="Datum requires an explicit DatumManager"):
+            fobs.serialize(Shareable({"d": Datum.blob_datum(b"hi")}))
+
+    def test_missing_datum_sections_raise_runtime_error(self, isolated_fobs):
+        payload = fobs.dumps(Shareable({"big": b"x" * 2048}), max_value_size=1024)
+        header = lobs._Header.from_bytes(payload[: lobs.HEADER_LEN])
+        main_only = payload[: lobs.HEADER_LEN + header.size]
+        main_body = payload[lobs.HEADER_LEN : lobs.HEADER_LEN + header.size]
+
+        with pytest.raises(RuntimeError, match="can't find datum for"):
+            lobs.load_from_bytes(main_only)
+
+        with pytest.raises(RuntimeError, match="can't find datum for"):
+            fobs.deserialize(main_body)
+
+        plain_payload = fobs.dumps({"big": b"y" * 2048}, max_value_size=1024)
+        plain_header = lobs._Header.from_bytes(plain_payload[: lobs.HEADER_LEN])
+        plain_main_only = plain_payload[: lobs.HEADER_LEN + plain_header.size]
+        with pytest.raises(RuntimeError, match="can't find datum for"):
+            lobs.load_from_bytes(plain_main_only)
+
+    def test_datum_manager_post_process_preserves_exception_message(self, monkeypatch):
         def boom(_mgr):
             raise ValueError("specific failure reason")
 
+        monkeypatch.delenv("NVFLARE_SECURE_LOGGING", raising=False)
         mgr = DatumManager()
         mgr.register_post_cb(boom)
         mgr.post_process()
         error = mgr.get_error()
         assert "ValueError" in error
         assert "specific failure reason" in error
+
+        monkeypatch.setenv("NVFLARE_SECURE_LOGGING", "1")
+        secure_mgr = DatumManager()
+        secure_mgr.register_post_cb(boom)
+        secure_mgr.post_process()
+        secure_error = secure_mgr.get_error()
+        assert "ValueError" in secure_error
+        assert "specific failure reason" not in secure_error
 
     @staticmethod
     def _check_decomposer(data, clear_decomposers=True):
