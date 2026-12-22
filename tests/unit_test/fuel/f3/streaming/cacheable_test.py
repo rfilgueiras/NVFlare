@@ -316,6 +316,45 @@ class TestCacheableObject:
         # Cleanup
         DownloadService.delete_transaction(tx_id)
 
+    def test_cacheable_object_byte_budget_evicts_and_reproduces(self, cell):
+        items = [bytes([i]) * 100 for i in range(10)]
+        produced = []
+
+        class CountingCacheable(CacheableObject):
+            def get_item_count(self) -> int:
+                return len(items)
+
+            def produce_item(self, index: int) -> bytes:
+                produced.append(index)
+                return items[index]
+
+        obj = CountingCacheable(items, max_chunk_size=100, max_cache_bytes=250)
+        tx_id = DownloadService.new_transaction(cell=cell, timeout=10.0, num_receivers=2)
+        try:
+            obj.set_transaction(tx_id, "ref-budget")
+            rc1, data1, state1 = obj.produce({}, "receiver1")
+            assert rc1 == ProduceRC.OK
+            assert data1 == [items[0]]
+
+            state2 = {}
+            received2 = []
+            for _ in range(10):
+                rc2, chunk, state2 = obj.produce(state2, "receiver2")
+                assert rc2 == ProduceRC.OK
+                received2.extend(chunk)
+                cached_bytes = sum(len(d) for d, _ in obj.cache if d is not None)
+                assert cached_bytes <= 250
+
+            assert received2 == items
+            assert obj.cache[0][0] is None
+
+            rc1_retry, data1_retry, _ = obj.produce({}, "receiver1")
+            assert rc1_retry == ProduceRC.OK
+            assert data1_retry == [items[0]]
+            assert produced.count(0) >= 2
+        finally:
+            DownloadService.delete_transaction(tx_id)
+
 
 class TestItemConsumer:
     """Test suite for ItemConsumer."""

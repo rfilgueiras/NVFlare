@@ -24,7 +24,7 @@ from nvflare.fuel.f3.comm_config_utils import requires_secure_connection
 from nvflare.fuel.f3.connection import BytesAlike, Connection
 from nvflare.fuel.f3.drivers import net_utils
 from nvflare.fuel.f3.drivers.aio_base_driver import AioBaseDriver
-from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
 from nvflare.fuel.f3.drivers.driver import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverCap, DriverParams
 from nvflare.fuel.f3.drivers.net_utils import get_tcp_urls
@@ -56,7 +56,14 @@ class WsConnection(Connection):
         self.aio_context.run_coro(self.websocket.close())
 
     def send_frame(self, frame: BytesAlike):
-        self.aio_context.run_coro(self._async_send_frame(frame))
+        if self.closing:
+            return
+        try:
+            run_coro_backpressure(self.aio_context, self._async_send_frame(frame), lambda: self.closing)
+        except Exception as ex:
+            if not self.closing:
+                log.error(f"Error sending frame for connection {self}, closing: {secure_format_exception(ex)}")
+                self.close()
 
     def _get_ws_properties(self) -> dict:
 

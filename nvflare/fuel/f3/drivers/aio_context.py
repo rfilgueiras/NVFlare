@@ -15,9 +15,27 @@ import asyncio
 import os
 import threading
 import time
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from typing import Callable
 
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.security.logging import secure_format_exception
+
+
+def run_coro_backpressure(aio_ctx: "AioContext", coro, is_closing: Callable[[], bool]):
+    future = aio_ctx.run_coro(coro)
+    try:
+        if asyncio.get_running_loop() is aio_ctx.get_event_loop():
+            return future
+    except RuntimeError:
+        pass
+    while not is_closing():
+        try:
+            return future.result(timeout=0.1)
+        except FuturesTimeoutError:
+            continue
+    future.cancel()
+    return None
 
 
 class AioContext:

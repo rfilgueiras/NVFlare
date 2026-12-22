@@ -164,21 +164,10 @@ def _get_datum_id(stream: BinaryIO, header: _Header):
     return str(uuid.UUID(uuid_str))  # this str version has "-" between parts
 
 
-def _get_one_section(stream: BinaryIO, expect_datum: bool):
-    """
-    Get one data section from the stream. A section represents a complete item: the main body of the serialized object
-    or a Datum.
-
-    Args:
-        stream: the stream that contains the data
-        expect_datum: whether the section is expected to be a Datum.
-
-    Returns: a tuple of (header, datum_id, data_bytes)
-
-    """
+def _read_section_header(stream: BinaryIO, expect_datum: bool):
     buf = stream.read(HEADER_LEN)
     if not buf:
-        return None, None, None
+        return None, None
 
     if len(buf) != HEADER_LEN:
         raise RuntimeError(f"cannot get {HEADER_LEN} header bytes")
@@ -194,16 +183,17 @@ def _get_one_section(stream: BinaryIO, expect_datum: bool):
         if header.marker != MARKER_MAIN:
             raise RuntimeError(f"expect main but got {header.marker}")
 
-    datum_id = None
-    if expect_datum:
-        datum_id = _get_datum_id(stream, header)
+    datum_id = _get_datum_id(stream, header) if expect_datum else None
+    return header, datum_id
 
-    data = stream.read(header.size)
+
+def _read_section_body(stream: BinaryIO, size: int) -> bytes:
+    data = stream.read(size)
     if not data:
-        raise RuntimeError(f"cannot get {header.size} data bytes")
+        raise RuntimeError(f"cannot get {size} data bytes")
 
-    if len(data) != header.size:
-        raise RuntimeError(f"expect {header.size} bytes but got {len(data)}")
+    if len(data) != size:
+        raise RuntimeError(f"expect {size} bytes but got {len(data)}")
     if not isinstance(data, bytes):
         # BufListStream may assemble a section from network chunks into a
         # bytearray (or return a memoryview into one chunk). FOBS has always
@@ -211,7 +201,17 @@ def _get_one_section(stream: BinaryIO, expect_datum: bool):
         # safetensors require that exact type.
         data = bytes(data)
 
-    return header, datum_id, data
+    return data
+
+
+def _stream_section_to_file(stream: BinaryIO, size: int, dest: BinaryIO):
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(remaining, MAX_BYTES_PER_READ))
+        if not chunk:
+            raise RuntimeError(f"expect {size} bytes but got {size - remaining}")
+        dest.write(chunk)
+        remaining -= len(chunk)
 
 
 def get_datum_dir():
@@ -259,34 +259,32 @@ def load_from_stream(stream: BinaryIO, fobs_ctx: Optional[dict] = None):
     """
     mgr = DatumManager(fobs_ctx=fobs_ctx)
 
-    # get main body
-    header, _, main_body = _get_one_section(stream, expect_datum=False)
+    header, _ = _read_section_header(stream, expect_datum=False)
     if not header:
         raise RuntimeError("invalid lobs content: missing main body")
+    main_body = _read_section_body(stream, header.size)
 
     staged_paths = {}
     try:
-        # try to get datums
         while True:
-            header, datum_id, body = _get_one_section(stream, expect_datum=True)
+            header, datum_id = _read_section_header(stream, expect_datum=True)
             if not header:
-                # all done
                 break
 
             assert isinstance(header, _Header)
             if datum_id in mgr.get_datums():
                 raise RuntimeError(f"duplicate datum ID: {datum_id}")
             if header.marker == MARKER_DATUM_TEXT:
-                # the body is utf-8 encoded bytes
+                body = _read_section_body(stream, header.size)
                 text = body.decode("utf-8")
                 datum = Datum.text_datum(text, header.dot)
             elif header.marker == MARKER_DATUM_BLOB:
+                body = _read_section_body(stream, header.size)
                 datum = Datum.blob_datum(body, header.dot)
             else:
-                # put the value in a file
                 with tempfile.NamedTemporaryFile(dir=get_datum_dir(), suffix=".dat", delete=False) as f:
                     staged_paths[datum_id] = f.name
-                    f.write(body)
+                    _stream_section_to_file(stream, header.size, f)
                 datum = Datum.file_datum(f.name, header.dot)
 
             datum.datum_id = datum_id

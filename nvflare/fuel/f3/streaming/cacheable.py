@@ -13,6 +13,7 @@
 # limitations under the License.
 import threading
 from abc import abstractmethod
+from collections import OrderedDict
 from typing import Any, List, Optional, Tuple
 
 from nvflare.fuel.f3.streaming.download_service import (
@@ -39,20 +40,26 @@ class CacheableObject(Downloadable):
 
     """
 
-    def __init__(self, obj: Any, max_chunk_size: int):
+    def __init__(self, obj: Any, max_chunk_size: int, max_cache_bytes: Optional[int] = None):
         """Constructor of CacheableObject.
 
         Args:
             obj: the object to be downloaded.
             max_chunk_size: max number of bytes for each chunk.
+            max_cache_bytes: optional byte budget for cached items; oldest entries are evicted when exceeded.
 
         Notes: The object must be able to be divided into multiple items. A chunk is generated for each item.
         """
         super().__init__(obj)
         check_non_negative_int("max_chunk_size", max_chunk_size)
+        if max_cache_bytes is not None:
+            check_non_negative_int("max_cache_bytes", max_cache_bytes)
         self.max_chunk_size = max_chunk_size
+        self.max_cache_bytes = max_cache_bytes
         self.size = self.get_item_count()
         self.cache: list[tuple[Optional[bytes], int]] = [(None, 0)] * self.size
+        self._cached_bytes = 0
+        self._cache_order: OrderedDict[int, int] = OrderedDict()
         self.lock = threading.Lock()
         self.num_receivers = 0
         self.logger = get_obj_logger(self)
@@ -112,6 +119,8 @@ class CacheableObject(Downloadable):
         """
         with self.lock:
             self.cache = None
+            self._cached_bytes = 0
+            self._cache_order.clear()
 
     def release(self):
         """Drop the reference to the source object.
@@ -160,8 +169,21 @@ class CacheableObject(Downloadable):
             if self.cache:
                 existing, count = self.cache[index]
                 if existing is None:
-                    self.cache[index] = (data, count)
-                    self.logger.debug(f"created and cached item {index} for {requester}: {len(data)} bytes")
+                    item_size = len(data)
+                    if self.max_cache_bytes is None:
+                        self.cache[index] = (data, count)
+                        self._cached_bytes += item_size
+                    elif item_size <= self.max_cache_bytes:
+                        while self._cache_order and self._cached_bytes + item_size > self.max_cache_bytes:
+                            old_idx, _ = self._cache_order.popitem(last=False)
+                            old_data, old_count = self.cache[old_idx]
+                            if old_data is not None:
+                                self.cache[old_idx] = (None, old_count)
+                                self._cached_bytes -= len(old_data)
+                        self.cache[index] = (data, count)
+                        self._cache_order[index] = item_size
+                        self._cached_bytes += item_size
+                    self.logger.debug(f"created and cached item {index} for {requester}: {item_size} bytes")
                 else:
                     data = existing
                     self.logger.debug(f"got item {index} from cache for {requester} (produced concurrently)")
@@ -178,6 +200,9 @@ class CacheableObject(Downloadable):
                 num_received += 1
                 if num_received >= self.num_receivers:
                     self.logger.debug(f"item {i} was received by {num_received} receivers - clear cache")
+                    if data is not None:
+                        self._cached_bytes -= len(data)
+                        self._cache_order.pop(i, None)
                     self.cache[i] = (None, num_received)
                 else:
                     self.cache[i] = (data, num_received)
