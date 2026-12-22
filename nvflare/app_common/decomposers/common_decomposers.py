@@ -22,7 +22,7 @@ from nvflare.app_common.abstract.model import ModelLearnable
 from nvflare.app_common.widgets.event_recorder import _CtxPropReq, _EventReq, _EventStats
 from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.fobs.datum import DatumManager
-from nvflare.fuel.utils.fobs.decomposer import DictDecomposer, Externalizer, Internalizer
+from nvflare.fuel.utils.fobs.decomposer import DictDecomposer
 
 
 class FLModelDecomposer(fobs.Decomposer):
@@ -30,31 +30,29 @@ class FLModelDecomposer(fobs.Decomposer):
         return FLModel
 
     def decompose(self, b: FLModel, manager: DatumManager = None) -> Any:
-        externalizer = Externalizer(manager)
         return (
             b.params_type,
-            externalizer.externalize(b.params),
-            externalizer.externalize(b.optimizer_params),
-            externalizer.externalize(b.metrics),
+            b.params,
+            b.optimizer_params,
+            b.metrics,
             b.start_round,
             b.current_round,
             b.total_rounds,
-            externalizer.externalize(b.meta),
+            b.meta,
         )
 
     def recompose(self, data: tuple, manager: DatumManager = None) -> FLModel:
         assert isinstance(data, tuple)
         pt, params, opt_params, metrics, sr, cr, tr, meta = data
-        internalizer = Internalizer(manager)
         return FLModel(
             params_type=pt,
-            params=internalizer.internalize(params),
-            optimizer_params=internalizer.internalize(opt_params),
-            metrics=internalizer.internalize(metrics),
+            params=params,
+            optimizer_params=opt_params,
+            metrics=metrics,
             start_round=sr,
             current_round=cr,
             total_rounds=tr,
-            meta=internalizer.internalize(meta),
+            meta=meta,
         )
 
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from io import BytesIO
 from typing import Any
 
 import numpy as np
@@ -107,6 +108,49 @@ class TestCommonDecomposers:
         new_npa = self._run_fobs(npa)
 
         assert (new_npa == npa).all()
+
+    @pytest.mark.parametrize(
+        "arr,expect_npy",
+        [
+            (np.array([1.0, 2.0, 3.0], dtype=np.float32), False),
+            (np.array([1, 2, 3], dtype=np.int64), False),
+            (np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2], False),
+            (np.empty((0, 4), dtype=np.float32), False),
+            (np.array(3.14, dtype=np.float32), True),
+            (np.array(["a", "b"]), True),
+            (np.array([(1, 2.0)], dtype=[("x", "i4"), ("y", "f4")]), True),
+            (np.array([1 + 2j], dtype=np.complex128), True),
+        ],
+    )
+    def test_np_array_decomposer_safetensors_and_fallback(self, arr, expect_npy):
+        from nvflare.app_common.decomposers.numpy_decomposers import NumpyArrayDecomposer
+        from nvflare.app_common.np.np_downloader import _NPY_MAGIC
+
+        dec = NumpyArrayDecomposer()
+        raw = dec.native_decompose(arr)
+        assert raw.startswith(_NPY_MAGIC) is expect_npy
+
+        restored = dec.native_recompose(raw)
+        assert restored.dtype == arr.dtype
+        assert restored.shape == arr.shape
+        assert np.array_equal(restored, arr)
+
+    def test_np_array_decomposer_object_dtype_rejected_without_pickle(self):
+        from nvflare.app_common.decomposers.numpy_decomposers import NumpyArrayDecomposer
+
+        with pytest.raises(ValueError, match="allow_pickle=False"):
+            NumpyArrayDecomposer().native_decompose(np.array([{"x": 1}], dtype=object))
+
+    def test_np_array_decomposer_legacy_npy_read(self):
+        from nvflare.app_common.decomposers.numpy_decomposers import NumpyArrayDecomposer
+
+        arr = np.array([[1.5, 2.5], [3.5, 4.5]], dtype=np.float32)
+        stream = BytesIO()
+        np.save(stream, arr, allow_pickle=False)
+
+        restored = NumpyArrayDecomposer().native_recompose(stream.getvalue())
+        assert restored.dtype == arr.dtype
+        assert np.array_equal(restored, arr)
 
     def test_ctx_prop_req(self):
 

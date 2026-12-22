@@ -168,7 +168,7 @@ class DatumManager:
             try:
                 cb(self, **cb_kwargs)
             except Exception as ex:
-                self.set_error(f"exception from post_cb {cb.__name__}: {type(ex)}")
+                self.set_error(f"exception from post_cb {cb.__name__}: {type(ex)}: {ex}")
 
     def get_datums(self):
         return self.datums
