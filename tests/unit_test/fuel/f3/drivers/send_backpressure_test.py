@@ -16,11 +16,12 @@ import asyncio
 import socket
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from nvflare.fuel.f3.drivers.aio_conn import AioConnection
-from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
 from nvflare.fuel.f3.drivers.aio_grpc_driver import AioStreamSession
 from nvflare.fuel.f3.drivers.aio_http_driver import WsConnection
 from nvflare.fuel.f3.drivers.grpc.qq import QQ, QueueClosed
@@ -141,8 +142,8 @@ def test_aio_connection_send_backpressure_sets_send_started_at_and_unblocks_on_c
         if peer is not None:
             peer.close()
         if server is not None:
-            ctx.run_coro(server.wait_closed())
             server.close()
+            ctx.run_coro(server.wait_closed()).result(timeout=2)
         _stop_aio_context(ctx, loop_thread)
 
 
@@ -247,3 +248,15 @@ def test_ws_connection_send_backpressure_unblocks_on_close():
         ctx.loop.call_soon_threadsafe(release.set)
     finally:
         _stop_aio_context(ctx, loop_thread)
+
+
+def test_run_coro_backpressure_exits_when_loop_is_closed():
+    loop = asyncio.new_event_loop()
+    loop.close()
+    pending = Future()
+    aio_ctx = MagicMock()
+    aio_ctx.get_event_loop.return_value = loop
+    aio_ctx.run_coro.return_value = pending
+
+    assert run_coro_backpressure(aio_ctx, object(), lambda: False) is None
+    assert not pending.cancelled()

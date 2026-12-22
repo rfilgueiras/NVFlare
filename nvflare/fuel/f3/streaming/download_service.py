@@ -2005,22 +2005,35 @@ class DownloadService:
                     for tx in finished_tx:
                         cls._delete_tx(tx, tombstone_finished_refs=True)
 
-                    cls._expire_finished_refs(now)
+                    try:
+                        cls._expire_finished_refs(now)
+                    except Exception as ex:
+                        if cls._logger:
+                            cls._logger.error(f"error expiring finished refs: {secure_format_exception(ex)}")
 
-                cls._expire_outcomes(now)
-                cls._reap_termination_markers()
+                try:
+                    cls._expire_outcomes(now)
+                except Exception as ex:
+                    if cls._logger:
+                        cls._logger.error(f"error expiring transaction outcomes: {secure_format_exception(ex)}")
 
-                for tx in expired_tx:
-                    tx.transaction_done(
-                        TransactionDoneStatus.TIMEOUT, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                    )
-                    cls._sync_termination_marker(tx)
+                try:
+                    cls._reap_termination_markers()
+                except Exception as ex:
+                    if cls._logger:
+                        cls._logger.error(f"error reaping termination markers: {secure_format_exception(ex)}")
 
-                for tx in finished_tx:
-                    tx.transaction_done(
-                        TransactionDoneStatus.FINISHED, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                    )
-                    cls._sync_termination_marker(tx)
+                for done_status, txs in (
+                    (TransactionDoneStatus.TIMEOUT, expired_tx),
+                    (TransactionDoneStatus.FINISHED, finished_tx),
+                ):
+                    for tx in txs:
+                        try:
+                            tx.transaction_done(done_status, on_outcome=functools.partial(cls._record_outcome, tx=tx))
+                            cls._sync_termination_marker(tx)
+                        except Exception as ex:
+                            if cls._logger:
+                                cls._logger.error(f"error settling tx {tx.tid}: {secure_format_exception(ex)}")
             except Exception as ex:
                 if cls._logger:
                     cls._logger.error(f"error in transaction monitor tick: {secure_format_exception(ex)}")

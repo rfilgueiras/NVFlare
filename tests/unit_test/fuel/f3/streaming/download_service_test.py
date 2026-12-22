@@ -1203,8 +1203,23 @@ class TestDownloadService:
     def test_monitor_tx_survives_unexpected_exception(self, caplog):
         import logging
 
+        from nvflare.fuel.f3.streaming.download_service import _Transaction
+
         service = make_isolated_download_service()
         service._logger = logging.getLogger("test_download_monitor")
+        released = []
+
+        class TrackingDownloadable(MockDownloadable):
+            def release(self):
+                released.append(True)
+                super().release()
+
+        tx = _Transaction(timeout=0.0, num_receivers=1)
+        tx.tid = "tx-expired"
+        tx.last_active_time = 0.0
+        tx.add_object(TrackingDownloadable([b"x"]), ref_id="ref-expired")
+        service._tx_table[tx.tid] = tx
+        service._outcome_owners[tx.tid] = tx
         calls = {"expire": 0, "sleep": 0}
 
         def flaky_expire(_now):
@@ -1230,6 +1245,9 @@ class TestDownloadService:
 
         assert calls["expire"] == 2
         assert "boom" in caplog.text
+        assert tx._settlement_complete is True
+        assert released == [True]
+        assert tx.tid not in service._terminating_txs
 
     def test_finished_refs_and_tx_outcomes_stay_bounded(self, monkeypatch):
         from nvflare.fuel.f3.streaming import download_service as ds_module

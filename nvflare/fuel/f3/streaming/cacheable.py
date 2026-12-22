@@ -59,7 +59,7 @@ class CacheableObject(Downloadable):
         self.size = self.get_item_count()
         self.cache: list[tuple[Optional[bytes], int]] = [(None, 0)] * self.size
         self._cached_bytes = 0
-        self._cache_order: OrderedDict[int, int] = OrderedDict()
+        self._cache_order: OrderedDict[int, None] = OrderedDict()
         self.lock = threading.Lock()
         self.num_receivers = 0
         self.logger = get_obj_logger(self)
@@ -173,6 +173,7 @@ class CacheableObject(Downloadable):
                     if self.max_cache_bytes is None:
                         self.cache[index] = (data, count)
                         self._cached_bytes += item_size
+                        self.logger.debug(f"created and cached item {index} for {requester}: {item_size} bytes")
                     elif item_size <= self.max_cache_bytes:
                         while self._cache_order and self._cached_bytes + item_size > self.max_cache_bytes:
                             old_idx, _ = self._cache_order.popitem(last=False)
@@ -181,9 +182,11 @@ class CacheableObject(Downloadable):
                                 self.cache[old_idx] = (None, old_count)
                                 self._cached_bytes -= len(old_data)
                         self.cache[index] = (data, count)
-                        self._cache_order[index] = item_size
+                        self._cache_order[index] = None
                         self._cached_bytes += item_size
-                    self.logger.debug(f"created and cached item {index} for {requester}: {item_size} bytes")
+                        self.logger.debug(f"created and cached item {index} for {requester}: {item_size} bytes")
+                    else:
+                        self.logger.debug(f"produced item {index} for {requester} without caching: {item_size} bytes")
                 else:
                     data = existing
                     self.logger.debug(f"got item {index} from cache for {requester} (produced concurrently)")
