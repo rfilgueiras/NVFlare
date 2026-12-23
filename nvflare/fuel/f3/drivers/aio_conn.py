@@ -102,6 +102,8 @@ class AioConnection(Connection):
                 log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
 
     def send_frame_parts(self, parts: Sequence[BytesAlike]):
+        if self.closing:
+            return
         safe_parts = [
             (
                 bytes(p)
@@ -112,9 +114,10 @@ class AioConnection(Connection):
             for p in parts
         ]
         try:
-            self.aio_ctx.run_coro(self._async_send_frame_parts(safe_parts))
+            run_coro_backpressure(self.aio_ctx, self._async_send_frame_parts(safe_parts), lambda: self.closing)
         except Exception as ex:
-            log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+            if not self.closing:
+                log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
 
     async def read_loop(self):
         try:
