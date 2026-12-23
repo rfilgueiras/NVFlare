@@ -14,6 +14,7 @@
 
 import csv
 import json
+import math
 import sys
 import threading
 import time
@@ -152,8 +153,11 @@ class HistPool(StatsPool):
         if len(marks) < 2:
             raise ValueError(f"marks must have at least two numbers but got {len(marks)}")
 
+        for mark in marks:
+            if not isinstance(mark, int) and not math.isfinite(mark):
+                raise ValueError(f"marks must contain finite values, but got {marks}")
         for i in range(1, len(marks)):
-            if marks[i] <= marks[i - 1]:
+            if not (marks[i] > marks[i - 1]):
                 raise ValueError(f"marks must contain increasing values, but got {marks}")
 
         # A range is defined: left <= N < right  [...)

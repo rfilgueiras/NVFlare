@@ -81,7 +81,18 @@ def test_bin_records_formats_and_round_trips():
 
 @pytest.mark.parametrize(
     "marks, error",
-    [([], "marks not specified"), ([1], "at least two"), ([1, 1], "increasing values"), ([2, 1], "increasing values")],
+    [
+        ([], "marks not specified"),
+        ([1], "at least two"),
+        ([1, 1], "increasing values"),
+        ([2, 1], "increasing values"),
+        ([float("nan"), 1.0], "finite values"),
+        ([1.0, float("nan")], "finite values"),
+        ([1.0, float("nan"), 2.0], "finite values"),
+        ([float("-inf"), 1.0], "finite values"),
+        ([1.0, float("inf")], "finite values"),
+        ([float("-inf"), 0.0, float("inf")], "finite values"),
+    ],
 )
 def test_hist_pool_validates_marks(marks, error):
     with pytest.raises(ValueError, match=error):

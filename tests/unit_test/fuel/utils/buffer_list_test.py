@@ -115,3 +115,35 @@ def test_read_cross_buffer_bytes_avoids_temporary_slice_allocation():
     assert len(out) == read_len
     assert peak < read_len * 1.15
     assert out == chunk + chunk
+
+
+def test_read_after_prefix_mutation_replacement_and_pop():
+    b0 = bytearray(b"0123")
+    bl = BufferList([b0, bytearray(b"4567")])
+    assert bytes(bl.read(4, 8)) == b"4567"
+    b0.extend(b"XX")
+    assert bytes(bl.read(4, 8)) == b"XX45"
+
+    a = b"X"
+    c = b"0123"
+    bl = BufferList([a, c, c])
+    assert bytes(bl.read(1, 5)) == b"0123"
+    bl.buf_list.pop(0)
+    assert bytes(bl.read(1, 5)) == b"1230"
+
+    bl = BufferList([b"0123", b"4567"])
+    assert bytes(bl.read(4, 8)) == b"4567"
+    bl.buf_list[0] = b"012345"
+    assert bytes(bl.read(4, 8)) == b"4545"
+
+
+def test_read_edge_cases_and_bounds():
+    bl = BufferList([b"", memoryview(b""), b"abcd"])
+    assert bytes(bl.read(0, 4)) == b"abcd"
+    assert bytes(bl.read(0, 0)) == b""
+    assert bytes(bl.read(2, 6)) == b"cd\x00\x00"
+
+    with pytest.raises(ValueError, match="start must be non-negative"):
+        bl.read(-1, 2)
+    with pytest.raises(ValueError, match="must not be less than start"):
+        bl.read(3, 1)

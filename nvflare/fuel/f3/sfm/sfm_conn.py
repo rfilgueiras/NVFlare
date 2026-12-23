@@ -76,8 +76,10 @@ class SfmConnection:
         self.control_send_lock = threading.Lock()
         self.control_sends_in_flight = set()
         self.stream_lock = threading.Lock()
-        self.stream_queue = deque()
-        self.stream_dispatching = False
+        self.handshake_queue = deque()
+        self.handshake_dispatching = False
+        self.stream_queues = {}
+        self.stream_dispatching = set()
 
     def get_name(self) -> str:
         return self.conn.name
