@@ -54,6 +54,7 @@ from nvflare.security.logging import secure_format_exception, secure_format_trac
 
 FRAME_THREAD_POOL_SIZE = 100
 CONN_THREAD_POOL_SIZE = 16
+MAX_PRE_HANDSHAKE_STREAM_QUEUES = 16
 INIT_WAIT = 1
 MAX_WAIT = 10
 SILENT_RECONNECT_TIME = 5
@@ -513,7 +514,7 @@ class ConnManager(ConnMonitor):
     def _stream_queue_key(headers: dict):
         origin = headers.get(MessageHeaderKey.ORIGIN)
         sid = headers.get(StreamHeaderKey.STREAM_ID)
-        if isinstance(origin, (str, type(None))) and isinstance(sid, (int, str, type(None))):
+        if isinstance(origin, (str, type(None))) and (sid is None or type(sid) is int or isinstance(sid, str)):
             return (origin, sid)
         return None
 
@@ -522,14 +523,20 @@ class ConnManager(ConnMonitor):
             sfm_conn.handshake_queue.clear()
             sfm_conn.stream_queues.clear()
 
+    def _log_submit_error(self, sfm_conn: SfmConnection, ex: RuntimeError):
+        if self.stopped:
+            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+        else:
+            log.error(f"Failed to schedule frame for connection {sfm_conn.get_name()}: {secure_format_exception(ex)}")
+
     def _submit_stream_drain(self, sfm_conn: SfmConnection, stream_key):
         try:
             self.frame_mgr_executor.submit(self._drain_stream_frames, sfm_conn, stream_key)
-        except RuntimeError:
+        except RuntimeError as ex:
             with sfm_conn.stream_lock:
                 sfm_conn.stream_queues.pop(stream_key, None)
                 sfm_conn.stream_dispatching.discard(stream_key)
-            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+            self._log_submit_error(sfm_conn, ex)
 
     def _enqueue_handshake_frame(
         self, sfm_conn: SfmConnection, frame: BytesAlike, prefix: Prefix, headers: Optional[dict]
@@ -546,11 +553,11 @@ class ConnManager(ConnMonitor):
         if should_submit:
             try:
                 self.frame_mgr_executor.submit(self._drain_handshake_frames, sfm_conn)
-            except RuntimeError:
+            except RuntimeError as ex:
                 with sfm_conn.stream_lock:
                     sfm_conn.handshake_queue.clear()
                     sfm_conn.handshake_dispatching = False
-                log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+                self._log_submit_error(sfm_conn, ex)
 
     def _drain_handshake_frames(self, sfm_conn: SfmConnection):
         while True:
@@ -588,6 +595,14 @@ class ConnManager(ConnMonitor):
                 return
             queue = sfm_conn.stream_queues.get(stream_key)
             if queue is None:
+                if (sfm_conn.handshake_dispatching or sfm_conn.sfm_endpoint is None) and len(
+                    sfm_conn.stream_queues
+                ) >= MAX_PRE_HANDSHAKE_STREAM_QUEUES:
+                    log.warning(
+                        f"Dropping pre-handshake stream frame for {sfm_conn.get_name()}: "
+                        f"pending stream queue limit ({MAX_PRE_HANDSHAKE_STREAM_QUEUES}) reached"
+                    )
+                    return
                 queue = deque()
                 sfm_conn.stream_queues[stream_key] = queue
             queue.append((frame, prefix, headers))
@@ -599,24 +614,35 @@ class ConnManager(ConnMonitor):
             self._submit_stream_drain(sfm_conn, stream_key)
 
     def _drain_stream_frames(self, sfm_conn: SfmConnection, stream_key):
-        while True:
-            with sfm_conn.stream_lock:
-                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
-                    sfm_conn.stream_queues.pop(stream_key, None)
-                    sfm_conn.stream_dispatching.discard(stream_key)
-                    return
-                queue = sfm_conn.stream_queues.get(stream_key)
-                if not queue:
-                    sfm_conn.stream_queues.pop(stream_key, None)
-                    sfm_conn.stream_dispatching.discard(stream_key)
-                    return
-                frame, prefix, headers = queue.popleft()
+        with sfm_conn.stream_lock:
+            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+                return
+            queue = sfm_conn.stream_queues.get(stream_key)
+            if not queue:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+                return
+            frame, prefix, headers = queue.popleft()
 
-            try:
-                self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
-            except Exception as ex:
-                log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
-                log.debug(secure_format_traceback())
+        resubmit = False
+        try:
+            self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
+        except Exception as ex:
+            log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
+            log.debug(secure_format_traceback())
+        finally:
+            with sfm_conn.stream_lock:
+                queue = sfm_conn.stream_queues.get(stream_key)
+                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED or not queue:
+                    sfm_conn.stream_queues.pop(stream_key, None)
+                    sfm_conn.stream_dispatching.discard(stream_key)
+                else:
+                    resubmit = True
+
+        if resubmit:
+            self._submit_stream_drain(sfm_conn, stream_key)
 
     def process_frame(self, sfm_conn: SfmConnection, frame: BytesAlike):
         if self.stopped:
@@ -626,11 +652,6 @@ class ConnManager(ConnMonitor):
         headers = None
         try:
             prefix = Prefix.from_bytes(frame)
-        except RuntimeError:
-            if self.stopped:
-                log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
-                return
-            raise
         except Exception:
             # Keep malformed-frame reporting in process_frame_task, which owns
             # the normal frame parser's exception handling.
@@ -661,8 +682,8 @@ class ConnManager(ConnMonitor):
 
         try:
             self.frame_mgr_executor.submit(self.process_frame_task, sfm_conn, frame, prefix, headers)
-        except RuntimeError:
-            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+        except RuntimeError as ex:
+            self._log_submit_error(sfm_conn, ex)
 
     def update_endpoint(self, sfm_conn: SfmConnection, data: dict):
 
