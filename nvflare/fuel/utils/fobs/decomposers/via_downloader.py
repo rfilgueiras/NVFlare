@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Optional
 
 import nvflare.fuel.utils.app_config_utils as acu
 from nvflare.apis.fl_constant import ConfigVarName, FLMetaKey
@@ -483,14 +483,23 @@ class ViaDownloaderDecomposer(fobs.Decomposer, ABC):
             manager.register_post_cb(self._process_items_to_datum)
         return item_id, target_id
 
-    def _create_downloadable(self, fobs_ctx: dict) -> Downloadable:
+    def _get_max_chunk_size(self, manager: Optional[DatumManager]) -> int:
+        var_name = self._config_var_name(ConfigVarName.DOWNLOAD_CHUNK_SIZE)
+        if manager is None:
+            return acu.get_int_var(var_name, self.max_chunk_size)
+        cache = getattr(manager, "_chunk_size_cache", None)
+        if cache is None:
+            cache = {}
+            manager._chunk_size_cache = cache
+        if var_name not in cache:
+            cache[var_name] = acu.get_int_var(var_name, self.max_chunk_size)
+        return cache[var_name]
+
+    def _create_downloadable(self, fobs_ctx: dict, manager: Optional[DatumManager] = None) -> Downloadable:
         dc = fobs_ctx.get(self.decompose_ctx_key)
         assert isinstance(dc, _DecomposeCtx)
         items = dc.target_items
-        max_chunk_size = acu.get_int_var(
-            self._config_var_name(ConfigVarName.DOWNLOAD_CHUNK_SIZE),
-            self.max_chunk_size,
-        )
+        max_chunk_size = self._get_max_chunk_size(manager)
         try:
             return self.to_downloadable(items, max_chunk_size, fobs_ctx)
         except Exception as e:
@@ -546,10 +555,6 @@ class ViaDownloaderDecomposer(fobs.Decomposer, ABC):
             )
             return {EncKey.TYPE: EncType.REF, EncKey.DATA: target.item_id}
 
-        max_chunk_size = acu.get_int_var(
-            self._config_var_name(ConfigVarName.DOWNLOAD_CHUNK_SIZE),
-            self.max_chunk_size,
-        )
         fobs_ctx = manager.fobs_ctx
         cell = fobs_ctx.get(fobs.FOBSContextKey.CELL)
         if not cell:
@@ -557,7 +562,14 @@ class ViaDownloaderDecomposer(fobs.Decomposer, ABC):
             fobs_ctx["native"] = True
 
         use_native = fobs_ctx.get("native", False)
-        if max_chunk_size <= 0 or use_native:
+        if use_native:
+            # use native decompose
+            self.logger.debug("using native_decompose")
+            data = self.native_decompose(target, manager)
+            return {EncKey.TYPE: EncType.NATIVE, EncKey.DATA: data}
+
+        max_chunk_size = self._get_max_chunk_size(manager)
+        if max_chunk_size <= 0:
             # use native decompose
             self.logger.debug("using native_decompose")
             data = self.native_decompose(target, manager)
@@ -748,7 +760,7 @@ class ViaDownloaderDecomposer(fobs.Decomposer, ABC):
 
         try:
             if not mgr.get_error():
-                datum = self._create_datum(fobs_ctx)
+                datum = self._create_datum(fobs_ctx, mgr)
                 mgr.add_datum(datum)
         except Exception as ex:
             self.logger.error(f"exception creating datum: {ex}")
@@ -757,8 +769,8 @@ class ViaDownloaderDecomposer(fobs.Decomposer, ABC):
     def _config_var_name(self, base_name: str):
         return f"{self.config_var_prefix}{base_name}"
 
-    def _create_datum(self, fobs_ctx: dict):
-        downloadable = self._create_downloadable(fobs_ctx)
+    def _create_datum(self, fobs_ctx: dict, manager: Optional[DatumManager] = None):
+        downloadable = self._create_downloadable(fobs_ctx, manager)
         cell = fobs_ctx.get(fobs.FOBSContextKey.CELL)
 
         # use download DOT

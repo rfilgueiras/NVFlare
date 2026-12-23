@@ -147,6 +147,9 @@ class Externalizer:
 
     def __init__(self, manager: DatumManager):
         self.manager = manager
+        self._visited = set()
+        self._memo = {}
+        self._active = False
 
     def externalize(self, target: Any):
         """Recursively externalize leaf nodes without mutating the source containers.
@@ -157,29 +160,103 @@ class Externalizer:
         """
         if not self.manager:
             return target
-
-        if isinstance(target, dict):
-            new_target = new_empty_container(type(target))
-            self._copy_instance_attrs(target, new_target)
-            for k, v in target.items():
-                new_target[k] = self.externalize(v)
-            return new_target
-        elif isinstance(target, list):
-            # Note: tuple is not supported since it is immutable.
-            new_target = new_empty_container(type(target))
-            self._copy_instance_attrs(target, new_target)
-            for v in target:
-                new_target.append(self.externalize(v))
-            return new_target
-        else:
+        if not isinstance(target, (dict, list)):
             return self.manager.externalize(target)
+        if self._active:
+            return self._externalize(target, set(), {})[0]
+        self._active = True
+        try:
+            return self._externalize(target, self._visited, self._memo)[0]
+        finally:
+            self._visited.clear()
+            self._memo.clear()
+            self._active = False
 
-    def _copy_instance_attrs(self, source: Any, target: Any):
-        if not hasattr(source, "__dict__") or not hasattr(target, "__dict__"):
+    def _externalize(self, target: Any, visited: set, memo: dict):
+        if not isinstance(target, (dict, list)):
+            return self.manager.externalize(target), False
+
+        obj_id = id(target)
+        if obj_id in memo:
+            return memo[obj_id], False
+        if obj_id in visited:
+            return target, True
+
+        visited.add(obj_id)
+        hit_cycle = False
+        try:
+            new_attrs, attr_cycle = self._externalize_instance_attrs(target, visited, memo)
+            hit_cycle = hit_cycle or attr_cycle
+            is_dict = isinstance(target, dict)
+            new_target = None
+
+            if is_dict:
+                for k, v in target.items():
+                    new_v, child_cycle = self._externalize(v, visited, memo)
+                    hit_cycle = hit_cycle or child_cycle
+                    if new_v is not v and new_target is None:
+                        new_target = new_empty_container(type(target))
+                        for pk, pv in target.items():
+                            if pk is k:
+                                break
+                            new_target[pk] = pv
+                    if new_target is not None:
+                        new_target[k] = new_v
+            else:
+                for i, v in enumerate(target):
+                    new_v, child_cycle = self._externalize(v, visited, memo)
+                    hit_cycle = hit_cycle or child_cycle
+                    if new_v is not v and new_target is None:
+                        new_target = new_empty_container(type(target))
+                        new_target.extend(target[:i])
+                    if new_target is not None:
+                        new_target.append(new_v)
+
+            if new_target is None:
+                if new_attrs is None:
+                    result = target
+                else:
+                    new_target = new_empty_container(type(target))
+                    if is_dict:
+                        new_target.update(target)
+                    else:
+                        new_target.extend(target)
+                    for name, value in new_attrs.items():
+                        setattr(new_target, name, value)
+                    result = new_target
+            else:
+                self._apply_instance_attrs(target, new_target, new_attrs)
+                result = new_target
+
+            if not hit_cycle:
+                memo[obj_id] = result
+            return result, hit_cycle
+        finally:
+            visited.discard(obj_id)
+
+    def _externalize_instance_attrs(self, source: Any, visited: set, memo: dict):
+        if type(source) in (dict, list) or not hasattr(source, "__dict__"):
+            return None, False
+
+        changed = None
+        hit_cycle = False
+        for name, value in vars(source).items():
+            new_value, attr_cycle = self._externalize(value, visited, memo)
+            hit_cycle = hit_cycle or attr_cycle
+            if new_value is not value:
+                if changed is None:
+                    changed = dict(vars(source))
+                changed[name] = new_value
+        return changed, hit_cycle
+
+    @staticmethod
+    def _apply_instance_attrs(source: Any, target: Any, new_attrs: Optional[dict]):
+        if type(source) in (dict, list) or not hasattr(source, "__dict__") or not hasattr(target, "__dict__"):
             return
 
-        for name, value in vars(source).items():
-            setattr(target, name, self.externalize(value))
+        attrs = new_attrs if new_attrs is not None else vars(source)
+        for name, value in attrs.items():
+            setattr(target, name, value)
 
 
 class Internalizer:
@@ -195,13 +272,27 @@ class Internalizer:
         """Recursively go through object tree (dict or list) and internalize leaf nodes."""
         if not self.manager:
             return target
+        return self._internalize(target, set())
 
+    def _internalize(self, target, visited: set) -> Any:
         if isinstance(target, dict):
+            obj_id = id(target)
+            if obj_id in visited:
+                return target
+            visited.add(obj_id)
             for k, v in target.items():
-                target[k] = self.internalize(v)
+                new_v = self._internalize(v, visited)
+                if new_v is not v:
+                    target[k] = new_v
         elif isinstance(target, list):
+            obj_id = id(target)
+            if obj_id in visited:
+                return target
+            visited.add(obj_id)
             for i, v in enumerate(target):
-                target[i] = self.internalize(v)
+                new_v = self._internalize(v, visited)
+                if new_v is not v:
+                    target[i] = new_v
         else:
             target = self.manager.internalize(target)
 
@@ -218,17 +309,9 @@ class DictDecomposer(Decomposer):
         return self.dict_type
 
     def decompose(self, target: dict, manager: DatumManager = None) -> Any:
-        # Convert the top-level dict subclass to a plain dict. Externalizer preserves dict/list subclass types,
-        # including nested subclasses, so starting from a plain copy prevents msgpack from re-entering this decomposer.
-        tc = target.copy()
-        externalizer = Externalizer(manager)
-        return externalizer.externalize(tc)
+        return dict(target)
 
     def recompose(self, data: dict, manager: DatumManager = None) -> dict:
-        internalizer = Internalizer(manager)
-        data = internalizer.internalize(data)
-        # Mirror the encode side (Externalizer): bypass __init__ for dict subclasses whose
-        # constructor requires arguments, so decode does not raise the same TypeError.
         obj = new_empty_container(self.dict_type)
         for k, v in data.items():
             obj[k] = v

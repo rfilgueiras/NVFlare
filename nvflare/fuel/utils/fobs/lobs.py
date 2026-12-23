@@ -304,9 +304,8 @@ def load_from_stream(stream: BinaryIO, fobs_ctx: Optional[dict] = None):
                 if not handler:
                     raise RuntimeError(f"cannot find handler for Datum Object Type {datum.dot}")
                 handler.process_datum(datum, mgr)
-        internalizer = Internalizer(mgr)
         obj = deserialize(main_body, mgr)
-        result = internalizer.internalize(obj)
+        result = Internalizer(mgr).internalize(obj) if (mgr.datums or mgr._saw_datum_ref) else obj
         _cleanup_staged_files(path for datum_id, path in staged_paths.items() if not mgr.is_datum_referenced(datum_id))
         return result
     except BaseException:

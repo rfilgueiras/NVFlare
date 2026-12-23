@@ -14,20 +14,17 @@
 """Decomposers for types from app_common and Machine Learning libraries."""
 import os
 from abc import ABC
-from io import BytesIO
 from typing import Any, Tuple
 
 import numpy as np
 
 import nvflare.fuel.utils.fobs.dots as dots
-from nvflare.app_common.np.np_downloader import ArrayDownloadable, download_arrays
+from nvflare.app_common.np.np_downloader import ArrayDownloadable, download_arrays, load_array, save_array
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.streaming.download_service import Downloadable
 from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.fobs.datum import DatumManager
 from nvflare.fuel.utils.fobs.decomposers.via_downloader import ViaDownloaderDecomposer
-
-_NPZ_EXTENSION = ".npz"
 
 
 class NumpyScalarDecomposer(fobs.Decomposer, ABC):
@@ -98,13 +95,10 @@ class NumpyArrayDecomposer(ViaDownloaderDecomposer):
         )
 
     def native_decompose(self, target: np.ndarray, manager: DatumManager = None) -> bytes:
-        stream = BytesIO()
-        np.save(stream, target, allow_pickle=False)
-        return stream.getvalue()
+        return save_array(target)
 
     def native_recompose(self, data: bytes, manager: DatumManager = None) -> np.ndarray:
-        stream = BytesIO(data)
-        return np.load(stream, allow_pickle=False)
+        return load_array(data)
 
 
 def register():
