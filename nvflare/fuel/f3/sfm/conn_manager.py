@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 import msgpack
 from cryptography import x509
 
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.identity import (
     CellIdentityResolver,
@@ -46,6 +47,7 @@ from nvflare.fuel.f3.sfm.prefix import PREFIX_LEN, Prefix
 from nvflare.fuel.f3.sfm.sfm_conn import SfmConnection
 from nvflare.fuel.f3.sfm.sfm_endpoint import SfmEndpoint
 from nvflare.fuel.f3.stats_pool import StatsPoolManager
+from nvflare.fuel.f3.streaming.stream_const import STREAM_CHANNEL, STREAM_DATA_TOPIC
 from nvflare.fuel.utils.admin_name_utils import is_valid_admin_client_name
 from nvflare.fuel.utils.buffer_list import BufferList
 from nvflare.security.logging import secure_format_exception, secure_format_traceback
@@ -418,21 +420,28 @@ class ConnManager(ConnMonitor):
             log.error(f"Error handling state change: {secure_format_exception(ex)}")
             log.debug(secure_format_traceback())
 
-    def process_frame_task(self, sfm_conn: SfmConnection, frame: BytesAlike):
+    def process_frame_task(
+        self,
+        sfm_conn: SfmConnection,
+        frame: BytesAlike,
+        prefix: Optional[Prefix] = None,
+        headers: Optional[dict] = None,
+    ):
 
         if self.stopped:
             return
 
         try:
-            prefix = Prefix.from_bytes(frame)
+            if prefix is None:
+                prefix = Prefix.from_bytes(frame)
+                if prefix.header_len == 0:
+                    headers = None
+                else:
+                    mv = frame if isinstance(frame, memoryview) else memoryview(frame)
+                    headers = msgpack.unpackb(mv[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
             log.debug(f"Received frame: {prefix} on {sfm_conn.conn}")
 
             mv = frame if isinstance(frame, memoryview) else memoryview(frame)
-            if prefix.header_len == 0:
-                headers = None
-            else:
-                headers = msgpack.unpackb(mv[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
-
             if prefix.type in (Types.HELLO, Types.READY):
                 data = self.get_dict_payload(prefix, frame)
                 version = data.get(HandshakeKeys.FLARE_PROTOCOL)
@@ -492,13 +501,71 @@ class ConnManager(ConnMonitor):
             log.error(f"Error processing frame: {secure_format_exception(ex)}")
             log.debug(secure_format_traceback())
 
+    @staticmethod
+    def _is_ordered_frame(prefix: Prefix, headers: Optional[dict]) -> bool:
+        if prefix.type in (Types.HELLO, Types.READY):
+            return True
+        return (
+            prefix.type == Types.DATA
+            and isinstance(headers, dict)
+            and headers.get(MessageHeaderKey.CHANNEL) == STREAM_CHANNEL
+            and headers.get(MessageHeaderKey.TOPIC) == STREAM_DATA_TOPIC
+        )
+
+    def _enqueue_ordered_frame(
+        self, sfm_conn: SfmConnection, frame: BytesAlike, prefix: Prefix, headers: Optional[dict]
+    ):
+        should_submit = False
+        with sfm_conn.stream_lock:
+            sfm_conn.stream_queue.append((frame, prefix, headers))
+            if not sfm_conn.stream_dispatching:
+                sfm_conn.stream_dispatching = True
+                should_submit = True
+
+        if should_submit:
+            try:
+                self.frame_mgr_executor.submit(self._drain_stream_frames, sfm_conn)
+            except RuntimeError:
+                with sfm_conn.stream_lock:
+                    sfm_conn.stream_queue.clear()
+                    sfm_conn.stream_dispatching = False
+                log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+
+    def _drain_stream_frames(self, sfm_conn: SfmConnection):
+        while True:
+            with sfm_conn.stream_lock:
+                if self.stopped:
+                    sfm_conn.stream_queue.clear()
+                    sfm_conn.stream_dispatching = False
+                    return
+                if not sfm_conn.stream_queue:
+                    sfm_conn.stream_dispatching = False
+                    return
+                frame, prefix, headers = sfm_conn.stream_queue.popleft()
+
+            try:
+                self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
+            except Exception as ex:
+                log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
+                log.debug(secure_format_traceback())
+
     def process_frame(self, sfm_conn: SfmConnection, frame: BytesAlike):
         if self.stopped:
             log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
             return
 
+        headers = None
         try:
             prefix = Prefix.from_bytes(frame)
+            if prefix.type == Types.PING:
+                sfm_conn.send_heartbeat_async(Types.PONG)
+                return
+            if prefix.type == Types.PONG:
+                log.debug(f"PONG received for {sfm_conn.conn}")
+                return
+            if prefix.type == Types.DATA and prefix.header_len > 0:
+                mv = frame if isinstance(frame, memoryview) else memoryview(frame)
+                headers = msgpack.unpackb(mv[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
         except RuntimeError:
             log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
             return
@@ -507,15 +574,12 @@ class ConnManager(ConnMonitor):
             # the normal frame parser's exception handling.
             prefix = None
 
-        if prefix is not None and prefix.type == Types.PING:
-            sfm_conn.send_heartbeat_async(Types.PONG)
-            return
-        if prefix is not None and prefix.type == Types.PONG:
-            log.debug(f"PONG received for {sfm_conn.conn}")
+        if prefix is not None and self._is_ordered_frame(prefix, headers):
+            self._enqueue_ordered_frame(sfm_conn, frame, prefix, headers)
             return
 
         try:
-            self.frame_mgr_executor.submit(self.process_frame_task, sfm_conn, frame)
+            self.frame_mgr_executor.submit(self.process_frame_task, sfm_conn, frame, prefix, headers)
         except RuntimeError:
             log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
 

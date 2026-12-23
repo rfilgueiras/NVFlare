@@ -15,6 +15,7 @@
 import logging
 import threading
 import time
+from collections import deque
 from typing import Optional
 
 import msgpack
@@ -74,6 +75,9 @@ class SfmConnection:
         self.send_started_at = 0.0
         self.control_send_lock = threading.Lock()
         self.control_sends_in_flight = set()
+        self.stream_lock = threading.Lock()
+        self.stream_queue = deque()
+        self.stream_dispatching = False
 
     def get_name(self) -> str:
         return self.conn.name

@@ -14,11 +14,12 @@
 
 import multiprocessing as mp
 import threading
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from nvflare.fuel.f3.streaming.stream_utils import CheckedExecutor, gen_stream_id
+from nvflare.fuel.f3.streaming.stream_utils import CheckedExecutor, FastBuffer, gen_stream_id
 from tests.timing_utils import WAIT_TIMEOUT, ObservedLock, ThreadGroup
 
 
@@ -144,3 +145,36 @@ class TestStreamUtils:
         assert executor.submit(lambda: "second item").result(timeout=2.0) == "second item"
         assert ran == ["first queued item"]
         executor.shutdown(wait=True)
+
+    def test_fast_buffer_append_semantics_and_copy_isolation(self):
+        fb = FastBuffer()
+        assert len(fb) == 0
+        assert bytes(fb.to_bytes()) == b""
+
+        fb = FastBuffer(b"ab")
+        src = bytearray(b"cd")
+        fb.append(src)
+        src[:] = b"zz"
+        fb.append(b"")
+        fb.append(memoryview(b"ef"))
+
+        assert len(fb) == 6
+        assert bytes(fb.to_bytes()) == b"abcdef"
+
+    def test_fast_buffer_append_avoids_ljust_peak_memory_blowup(self):
+        chunk = b"x" * (1024 * 1024)
+        count = 33
+        expected_bytes = count * len(chunk)
+
+        tracemalloc.start()
+        try:
+            fb = FastBuffer()
+            for _ in range(count):
+                fb.append(chunk)
+            result = fb.to_bytes()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert len(result) == expected_bytes
+        assert peak < expected_bytes * 1.25

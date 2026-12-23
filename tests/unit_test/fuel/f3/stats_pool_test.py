@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import sys
 
 import pytest
 
@@ -235,3 +236,37 @@ def test_base_interfaces_are_no_ops():
     assert pool.from_dict({}) is None
     assert writer.write("pool", "category", 1.0, 1.0) is None
     assert writer.close() is None
+
+
+def test_hist_pool_bisect_matches_linear_scan_on_boundaries_and_extremes():
+    marks = [0.0001, 0.0005, 0.001, 0.01, 0.1, 1.0, 2.0]
+    pool = HistPool("perf", "perf pool", marks, "second")
+    max_float = sys.float_info.max
+    samples = [
+        float("-inf"),
+        -max_float,
+        -1.0,
+        0.0,
+        marks[0],
+        marks[0] - 1e-9,
+        marks[0] + 1e-9,
+        marks[3],
+        marks[-1],
+        marks[-1] - 1e-9,
+        marks[-1] + 1e-9,
+        max_float,
+        float("inf"),
+        float("nan"),
+    ]
+    for m in marks:
+        samples.append(m)
+
+    expected = [0] * len(pool.ranges)
+    for value in samples:
+        pool.record_value("cat", value)
+        for i, (left, right) in enumerate(pool.ranges):
+            if left <= value < right:
+                expected[i] += 1
+
+    actual = [b.count if b is not None else 0 for b in pool.cat_bins["cat"]]
+    assert actual == expected
