@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 import msgpack
 from cryptography import x509
 
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.identity import (
     CellIdentityResolver,
@@ -46,12 +47,14 @@ from nvflare.fuel.f3.sfm.prefix import PREFIX_LEN, Prefix
 from nvflare.fuel.f3.sfm.sfm_conn import SfmConnection
 from nvflare.fuel.f3.sfm.sfm_endpoint import SfmEndpoint
 from nvflare.fuel.f3.stats_pool import StatsPoolManager
+from nvflare.fuel.f3.streaming.stream_const import STREAM_CHANNEL, STREAM_DATA_TOPIC, StreamHeaderKey
 from nvflare.fuel.utils.admin_name_utils import is_valid_admin_client_name
 from nvflare.fuel.utils.buffer_list import BufferList
 from nvflare.security.logging import secure_format_exception, secure_format_traceback
 
 FRAME_THREAD_POOL_SIZE = 100
 CONN_THREAD_POOL_SIZE = 16
+MAX_PRE_HANDSHAKE_STREAM_QUEUES = 16
 INIT_WAIT = 1
 MAX_WAIT = 10
 SILENT_RECONNECT_TIME = 5
@@ -418,19 +421,26 @@ class ConnManager(ConnMonitor):
             log.error(f"Error handling state change: {secure_format_exception(ex)}")
             log.debug(secure_format_traceback())
 
-    def process_frame_task(self, sfm_conn: SfmConnection, frame: BytesAlike):
+    def process_frame_task(
+        self,
+        sfm_conn: SfmConnection,
+        frame: BytesAlike,
+        prefix: Optional[Prefix] = None,
+        headers: Optional[dict] = None,
+    ):
 
         if self.stopped:
             return
 
         try:
-            prefix = Prefix.from_bytes(frame)
+            if prefix is None:
+                prefix = Prefix.from_bytes(frame)
+                if prefix.header_len == 0:
+                    headers = None
+                else:
+                    mv = frame if isinstance(frame, memoryview) else memoryview(frame)
+                    headers = msgpack.unpackb(mv[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
             log.debug(f"Received frame: {prefix} on {sfm_conn.conn}")
-
-            if prefix.header_len == 0:
-                headers = None
-            else:
-                headers = msgpack.unpackb(frame[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
 
             if prefix.type in (Types.HELLO, Types.READY):
                 data = self.get_dict_payload(prefix, frame)
@@ -491,32 +501,189 @@ class ConnManager(ConnMonitor):
             log.error(f"Error processing frame: {secure_format_exception(ex)}")
             log.debug(secure_format_traceback())
 
+    @staticmethod
+    def _is_stream_data_frame(prefix: Prefix, headers: Optional[dict]) -> bool:
+        return (
+            prefix.type == Types.DATA
+            and isinstance(headers, dict)
+            and headers.get(MessageHeaderKey.CHANNEL) == STREAM_CHANNEL
+            and headers.get(MessageHeaderKey.TOPIC) == STREAM_DATA_TOPIC
+        )
+
+    @staticmethod
+    def _stream_queue_key(headers: dict):
+        origin = headers.get(MessageHeaderKey.ORIGIN)
+        sid = headers.get(StreamHeaderKey.STREAM_ID)
+        if isinstance(origin, (str, type(None))) and (sid is None or type(sid) is int or isinstance(sid, str)):
+            return (origin, sid)
+        return None
+
+    def _clear_connection_queues(self, sfm_conn: SfmConnection):
+        with sfm_conn.stream_lock:
+            sfm_conn.handshake_queue.clear()
+            sfm_conn.stream_queues.clear()
+
+    def _log_submit_error(self, sfm_conn: SfmConnection, ex: RuntimeError):
+        if self.stopped:
+            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+        else:
+            log.error(f"Failed to schedule frame for connection {sfm_conn.get_name()}: {secure_format_exception(ex)}")
+
+    def _submit_stream_drain(self, sfm_conn: SfmConnection, stream_key):
+        try:
+            self.frame_mgr_executor.submit(self._drain_stream_frames, sfm_conn, stream_key)
+        except RuntimeError as ex:
+            with sfm_conn.stream_lock:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+            self._log_submit_error(sfm_conn, ex)
+
+    def _enqueue_handshake_frame(
+        self, sfm_conn: SfmConnection, frame: BytesAlike, prefix: Prefix, headers: Optional[dict]
+    ):
+        should_submit = False
+        with sfm_conn.stream_lock:
+            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
+                return
+            sfm_conn.handshake_queue.append((frame, prefix, headers))
+            if not sfm_conn.handshake_dispatching:
+                sfm_conn.handshake_dispatching = True
+                should_submit = True
+
+        if should_submit:
+            try:
+                self.frame_mgr_executor.submit(self._drain_handshake_frames, sfm_conn)
+            except RuntimeError as ex:
+                with sfm_conn.stream_lock:
+                    sfm_conn.handshake_queue.clear()
+                    sfm_conn.handshake_dispatching = False
+                self._log_submit_error(sfm_conn, ex)
+
+    def _drain_handshake_frames(self, sfm_conn: SfmConnection):
+        while True:
+            pending_keys = []
+            with sfm_conn.stream_lock:
+                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
+                    sfm_conn.handshake_queue.clear()
+                    sfm_conn.stream_queues.clear()
+                    sfm_conn.handshake_dispatching = False
+                    return
+                if not sfm_conn.handshake_queue:
+                    sfm_conn.handshake_dispatching = False
+                    for key in sfm_conn.stream_queues:
+                        if key not in sfm_conn.stream_dispatching:
+                            sfm_conn.stream_dispatching.add(key)
+                            pending_keys.append(key)
+                    break
+                frame, prefix, headers = sfm_conn.handshake_queue.popleft()
+
+            try:
+                self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
+            except Exception as ex:
+                log.error(f"Error processing handshake frame: {secure_format_exception(ex)}")
+                log.debug(secure_format_traceback())
+
+        for key in pending_keys:
+            self._submit_stream_drain(sfm_conn, key)
+
+    def _enqueue_stream_frame(
+        self, sfm_conn: SfmConnection, stream_key, frame: BytesAlike, prefix: Prefix, headers: Optional[dict]
+    ):
+        should_submit = False
+        with sfm_conn.stream_lock:
+            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
+                return
+            queue = sfm_conn.stream_queues.get(stream_key)
+            if queue is None:
+                if (sfm_conn.handshake_dispatching or sfm_conn.sfm_endpoint is None) and len(
+                    sfm_conn.stream_queues
+                ) >= MAX_PRE_HANDSHAKE_STREAM_QUEUES:
+                    log.warning(
+                        f"Dropping pre-handshake stream frame for {sfm_conn.get_name()}: "
+                        f"pending stream queue limit ({MAX_PRE_HANDSHAKE_STREAM_QUEUES}) reached"
+                    )
+                    return
+                queue = deque()
+                sfm_conn.stream_queues[stream_key] = queue
+            queue.append((frame, prefix, headers))
+            if not sfm_conn.handshake_dispatching and stream_key not in sfm_conn.stream_dispatching:
+                sfm_conn.stream_dispatching.add(stream_key)
+                should_submit = True
+
+        if should_submit:
+            self._submit_stream_drain(sfm_conn, stream_key)
+
+    def _drain_stream_frames(self, sfm_conn: SfmConnection, stream_key):
+        with sfm_conn.stream_lock:
+            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+                return
+            queue = sfm_conn.stream_queues.get(stream_key)
+            if not queue:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+                return
+            frame, prefix, headers = queue.popleft()
+
+        resubmit = False
+        try:
+            self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
+        except Exception as ex:
+            log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
+            log.debug(secure_format_traceback())
+        finally:
+            with sfm_conn.stream_lock:
+                queue = sfm_conn.stream_queues.get(stream_key)
+                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED or not queue:
+                    sfm_conn.stream_queues.pop(stream_key, None)
+                    sfm_conn.stream_dispatching.discard(stream_key)
+                else:
+                    resubmit = True
+
+        if resubmit:
+            self._submit_stream_drain(sfm_conn, stream_key)
+
     def process_frame(self, sfm_conn: SfmConnection, frame: BytesAlike):
         if self.stopped:
             log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
             return
 
+        headers = None
         try:
             prefix = Prefix.from_bytes(frame)
-        except RuntimeError:
-            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
-            return
         except Exception:
             # Keep malformed-frame reporting in process_frame_task, which owns
             # the normal frame parser's exception handling.
             prefix = None
 
-        if prefix is not None and prefix.type == Types.PING:
-            sfm_conn.send_heartbeat_async(Types.PONG)
-            return
-        if prefix is not None and prefix.type == Types.PONG:
-            log.debug(f"PONG received for {sfm_conn.conn}")
-            return
+        if prefix is not None:
+            if prefix.type == Types.PING:
+                sfm_conn.send_heartbeat_async(Types.PONG)
+                return
+            if prefix.type == Types.PONG:
+                log.debug(f"PONG received for {sfm_conn.conn}")
+                return
+            if prefix.type in (Types.HELLO, Types.READY):
+                self._enqueue_handshake_frame(sfm_conn, frame, prefix, headers)
+                return
+            if prefix.type == Types.DATA and prefix.header_len > 0:
+                try:
+                    mv = frame if isinstance(frame, memoryview) else memoryview(frame)
+                    headers = msgpack.unpackb(mv[PREFIX_LEN : PREFIX_LEN + prefix.header_len])
+                except Exception:
+                    prefix = None
+
+        if prefix is not None and self._is_stream_data_frame(prefix, headers):
+            stream_key = self._stream_queue_key(headers)
+            if stream_key is not None:
+                self._enqueue_stream_frame(sfm_conn, stream_key, frame, prefix, headers)
+                return
 
         try:
-            self.frame_mgr_executor.submit(self.process_frame_task, sfm_conn, frame)
-        except RuntimeError:
-            log.debug(f"Frame received after shutdown for connection {sfm_conn.get_name()}")
+            self.frame_mgr_executor.submit(self.process_frame_task, sfm_conn, frame, prefix, headers)
+        except RuntimeError as ex:
+            self._log_submit_error(sfm_conn, ex)
 
     def update_endpoint(self, sfm_conn: SfmConnection, data: dict):
 
@@ -661,6 +828,8 @@ class ConnManager(ConnMonitor):
 
     def close_connection(self, connection: Connection):
 
+        endpoint = None
+        drain = False
         with self.lock:
             name = connection.name
             if name not in self.sfm_conns:
@@ -669,18 +838,19 @@ class ConnManager(ConnMonitor):
 
             sfm_conn = self.sfm_conns.pop(name)
             sfm_endpoint = sfm_conn.sfm_endpoint
-            if sfm_endpoint is None:
-                log.debug(f"Connection {name} is closed before SFM handshake")
-                return
+            if sfm_endpoint is not None:
+                endpoint = sfm_endpoint.endpoint
+                old_state = endpoint.state
+                sfm_endpoint.remove_connection(sfm_conn)
 
-            endpoint = sfm_endpoint.endpoint
-            old_state = endpoint.state
-            sfm_endpoint.remove_connection(sfm_conn)
+                state = EndpointState.READY if sfm_endpoint.connections else EndpointState.DISCONNECTED
+                endpoint.state = state
+                drain = old_state != state and self.queue_endpoint_notification(endpoint)
 
-            state = EndpointState.READY if sfm_endpoint.connections else EndpointState.DISCONNECTED
-            endpoint.state = state
-            drain = old_state != state and self.queue_endpoint_notification(endpoint)
-
+        self._clear_connection_queues(sfm_conn)
+        if sfm_endpoint is None:
+            log.debug(f"Connection {name} is closed before SFM handshake")
+            return
         if drain:
             self.drain_endpoint_notifications(endpoint.name)
 

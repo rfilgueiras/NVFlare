@@ -106,47 +106,23 @@ class FastBuffer:
     """A buffer with fast appending"""
 
     def __init__(self, buf: BytesAlike = None):
-        if not buf:
-            self.capacity = 1024
-        else:
-            self.capacity = len(buf)
-
-        self.buffer = bytearray(self.capacity)
-        if buf:
-            self.buffer[:] = buf
-            self.size = len(buf)
-        else:
-            self.size = 0
+        self.buffer = bytearray(buf) if buf else bytearray()
+        self.size = len(self.buffer)
+        self.capacity = self.size
 
     def to_bytes(self) -> BytesAlike:
         """Return bytes-like object.
         Once this method is called, append() may not work any longer, since the buffer may have been exported"""
-
-        if self.capacity == self.size:
-            result = self.buffer
-        else:
-            view = wrap_view(self.buffer)
-            result = view[0 : self.size]
-
-        return result
+        return self.buffer
 
     def append(self, buf: BytesAlike):
-        """Fast append by doubling the size of the buffer when it runs out"""
-
+        """Append bytes-like data into the underlying bytearray."""
         if not buf:
             return self
 
-        length = len(buf)
-        remaining = self.capacity - self.size
-        if length > remaining:
-            # Expanding the array as least twice the current capacity
-            new_cap = max(length + self.size, 2 * self.capacity)
-            self.buffer = self.buffer.ljust(new_cap, b"\x00")
-            self.capacity = new_cap
-
-        self.buffer[self.size :] = buf
-        self.size += length
-
+        self.buffer.extend(buf)
+        self.size = len(self.buffer)
+        self.capacity = self.size
         return self
 
     def __len__(self):
