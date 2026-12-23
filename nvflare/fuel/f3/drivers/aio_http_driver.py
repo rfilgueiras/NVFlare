@@ -462,6 +462,7 @@ class AioHttpDriver(AioBaseDriver):
         entry = None
         segments = None
         seg_ends = None
+        _keep_alive = None
         with self._blobs_lock:
             expired_callbacks = self._purge_expired_blobs_locked(now)
             candidate = self._blobs.get(blob_id)
@@ -480,6 +481,7 @@ class AioHttpDriver(AioBaseDriver):
                 entry = candidate
                 segments = entry.segments
                 seg_ends = entry.seg_ends
+                _keep_alive = entry.keep_alive
                 if len(entry.claimed_parts) == entry.num_parts:
                     self._blobs.pop(blob_id, None)
         for cb in expired_callbacks:

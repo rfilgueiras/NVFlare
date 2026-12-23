@@ -362,20 +362,27 @@ class _Ref:
         self._terminal_progress_state = None
         self._progress_lock = threading.Lock()
 
-    def begin_http_blob_slot(self, receiver: str, total_bytes: int, expect_confirm: bool) -> int:
+    def begin_http_blob_slot(
+        self, receiver: str, total_bytes: int, expect_confirm: bool
+    ) -> Tuple[Optional[int], Optional[str]]:
         old = None
+        confirm_nonce = None
         with self._progress_lock:
+            if receiver in self.receiver_statuses:
+                return None, None
+            if expect_confirm:
+                confirm_nonce = uuid.uuid4().hex
+                self._pending_confirms[receiver] = (DownloadStatus.FAILED, confirm_nonce)
+                self._pending_confirm_bytes[receiver] = total_bytes
+            else:
+                self._pending_confirm_bytes.pop(receiver, None)
             gen = self._http_gen.get(receiver, 0) + 1
             self._http_gen[receiver] = gen
             old = self._http_blobs.get(receiver)
             self._http_blobs[receiver] = (gen, None, None)
-            if expect_confirm:
-                self._pending_confirm_bytes[receiver] = total_bytes
-            else:
-                self._pending_confirm_bytes.pop(receiver, None)
         if old is not None and old[1] is not None and old[2] is not None:
             _invoke_cb_safely(self.tx.logger, f"release HTTP blob {old[2]}", old[1].release_blob, old[2])
-        return gen
+        return gen, confirm_nonce
 
     def attach_http_blob(self, receiver: str, gen: int, driver: Any, blob_id: str) -> bool:
         with self._progress_lock:
@@ -2063,13 +2070,9 @@ class DownloadService:
             ref.emit_progress(receiver_id=requester, state=TransferProgressState.ACTIVE)
 
             expect_confirm = bool(payload.get(_PropKey.CONFIRM_CAPABLE)) and _receiver_confirm_enabled()
-            confirm_nonce = None
-            if expect_confirm:
-                confirm_nonce = ref.obj_served(requester, status=DownloadStatus.FAILED, expect_confirm=True)
-                if confirm_nonce is None:
-                    return make_reply(ReturnCode.OK, body={"supported": False})
-
-            gen = ref.begin_http_blob_slot(requester, total_bytes, expect_confirm)
+            gen, confirm_nonce = ref.begin_http_blob_slot(requester, total_bytes, expect_confirm)
+            if gen is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
 
             def _on_done(ok: bool) -> None:
                 is_active, _counted = ref.finish_http_blob(requester, gen, ok, total_bytes)

@@ -721,7 +721,6 @@ def test_blob_purge_loop_survives_exception(monkeypatch):
                 raise RuntimeError("transient")
             driver.stop_connection_admission()
 
-        monkeypatch.setattr(ds_mod, "get_http_driver_for_cell", lambda cell, listener=False: driver)
         monkeypatch.setattr("nvflare.fuel.f3.drivers.aio_http_driver.BLOB_PURGE_INTERVAL", 0.01)
         driver.purge_expired_blobs = _flaky_purge
         await asyncio.wait_for(driver._blob_purge_loop(), timeout=1.0)
@@ -802,7 +801,8 @@ def test_download_cancelled_sends_failed_confirm_and_fallback_clears_bytes(monke
     try:
         rid = DownloadService.add_object(tx, TensorDownloadable({"w": torch.ones(4)}, 1024))
         ref = DownloadService._ref_table[rid]
-        ref.begin_http_blob_slot("site-x", 9999, expect_confirm=True)
+        gen, blob_nonce = ref.begin_http_blob_slot("site-x", 9999, expect_confirm=True)
+        assert gen is not None and blob_nonce is not None
         assert ref._pending_confirm_bytes["site-x"] == 9999
         nonce = ref.obj_served("site-x", DownloadStatus.SUCCESS, expect_confirm=True)
         assert nonce is not None
@@ -914,3 +914,96 @@ def test_build_http_blob_serializes_concurrent_cold_start(monkeypatch):
         t.join(timeout=5.0)
     assert len(builds) == 1
     assert all(r is results[0] for r in results)
+
+
+def test_atomic_grant_slot_prevents_pending_nonce_desync(monkeypatch):
+    DownloadService.shutdown()
+    try:
+        a_paused = threading.Event()
+        resume_a = threading.Event()
+        released = []
+        counter = [0]
+        counter_lock = threading.Lock()
+
+        class FakeDriver:
+            app = object()
+
+            def register_blob(self, segments, total_bytes, ttl, num_parts=1, on_done=None, keep_alive=None):
+                with counter_lock:
+                    counter[0] += 1
+                    idx = counter[0]
+                return f"bid-{idx}", f"grant-{idx}"
+
+            def release_blob(self, blob_id):
+                released.append(blob_id)
+
+        fake_cell = MagicMock()
+        fake_driver = FakeDriver()
+        monkeypatch.setattr(ds_mod, "get_http_driver_for_cell", lambda cell, listener=False: fake_driver)
+        monkeypatch.setattr(ds_mod, "_receiver_confirm_enabled", lambda: True)
+
+        tx = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["site-a"])
+        rid = DownloadService.add_object(tx, TensorDownloadable({"w": torch.ones(4)}, 1024))
+        ref = DownloadService._ref_table[rid]
+        orig_begin = ref.begin_http_blob_slot
+        first_call = [True]
+
+        def _paused_begin(*args, **kwargs):
+            if first_call[0]:
+                first_call[0] = False
+                a_paused.set()
+                assert resume_a.wait(timeout=5.0)
+            return orig_begin(*args, **kwargs)
+
+        ref.begin_http_blob_slot = _paused_begin
+        req = new_cell_message(
+            headers={MessageHeaderKey.ORIGIN: "site-a"},
+            payload={_PropKey.REF_ID: rid, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+        )
+        results = {}
+        t_a = threading.Thread(target=lambda: results.setdefault("a", DownloadService._handle_blob_grant(req)))
+        t_a.start()
+        assert a_paused.wait(timeout=5.0)
+        reply_b = DownloadService._handle_blob_grant(req)
+        resume_a.set()
+        t_a.join(timeout=5.0)
+        reply_a = results["a"]
+
+        assert reply_b.payload["blob_id"] == "bid-1"
+        assert reply_a.payload["blob_id"] == "bid-2"
+        assert released == ["bid-1"]
+        assert ref._pending_confirms["site-a"][1] == reply_a.payload[_PropKey.CONFIRM_NONCE]
+        assert ref._http_blobs["site-a"][2] == "bid-2"
+
+        DownloadService._handle_confirm(rid, "site-a", DownloadStatus.SUCCESS, reply_b.payload[_PropKey.CONFIRM_NONCE])
+        assert DownloadService.get_transaction_info(tx) is not None
+        DownloadService._handle_confirm(rid, "site-a", DownloadStatus.SUCCESS, reply_a.payload[_PropKey.CONFIRM_NONCE])
+        assert DownloadService.get_transaction_info(tx) is None
+    finally:
+        DownloadService.shutdown()
+
+
+def test_multipart_partial_disconnect_fails_blob():
+    async def run():
+        driver = AioHttpDriver()
+        data = os.urandom(512)
+        done_cb = []
+        bid, grant = driver.register_blob([memoryview(data)], len(data), ttl=30.0, num_parts=2, on_done=done_cb.append)
+        app = _start_blob_app(driver)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession() as sess:
+                async with sess.get(
+                    f"http://127.0.0.1:{port}/{BLOB_PATH}/{bid}/0", headers={BLOB_GRANT_HEADER: grant}
+                ) as r0:
+                    assert r0.status == 200 and len(await r0.read()) == 256
+            driver.release_blob(bid)
+            _wait_for(lambda: done_cb == [False])
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
