@@ -18,7 +18,7 @@ from typing import Sequence
 
 from nvflare.fuel.f3.comm_error import CommError
 from nvflare.fuel.f3.connection import BytesAlike, Connection
-from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
 from nvflare.fuel.f3.drivers.connector_info import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.drivers.net_utils import MAX_FRAME_SIZE
@@ -93,10 +93,13 @@ class AioConnection(Connection):
         self.writer.close()
 
     def send_frame(self, frame: BytesAlike):
+        if self.closing:
+            return
         try:
-            self.aio_ctx.run_coro(self._async_send_frame(frame))
+            run_coro_backpressure(self.aio_ctx, self._async_send_frame(frame), lambda: self.closing)
         except Exception as ex:
-            log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+            if not self.closing:
+                log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
 
     def send_frame_parts(self, parts: Sequence[BytesAlike]):
         safe_parts = [

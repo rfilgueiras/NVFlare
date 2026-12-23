@@ -80,6 +80,8 @@ def make_download_grant(ref_id: str) -> _DownloadGrant:
 _SOURCE_FAILURE_TTL = 1800.0
 _MAX_SOURCE_FAILURE_REFS = 256
 _MAX_SOURCE_FAILURE_TOMBSTONES = 4096
+_MAX_FINISHED_REFS = 4096
+_MAX_TX_OUTCOMES = 4096
 _SOURCE_FAILURE_NOTIFY_TIMEOUT = 3.0
 _SOURCE_FAILURE_NOTIFY_TOTAL_TIMEOUT = 10.0
 _SOURCE_FAILURE_NOTIFY_ATTEMPTS = 4
@@ -1620,7 +1622,10 @@ class DownloadService:
             cls._ref_table.pop(r.rid, None)
             if tombstone_finished_refs:
                 with r._progress_lock:
+                    cls._finished_refs.pop(r.rid, None)
                     cls._finished_refs[r.rid] = _FinishedRef(dict(r.receiver_statuses), dict(r._terminal_states), now)
+                while len(cls._finished_refs) > _MAX_FINISHED_REFS:
+                    cls._finished_refs.pop(next(iter(cls._finished_refs)))
             else:
                 cls._finished_refs.pop(r.rid, None)
 
@@ -1672,7 +1677,10 @@ class DownloadService:
             # receipt becomes queryable, not when the verdict was computed -- a slow
             # settlement must not record a receipt that is already expired
             outcome = dataclasses.replace(outcome, timestamp=time.time())
+            cls._tx_outcomes.pop(outcome.tx_id, None)
             cls._tx_outcomes[outcome.tx_id] = outcome
+            while len(cls._tx_outcomes) > _MAX_TX_OUTCOMES:
+                cls._tx_outcomes.pop(next(iter(cls._tx_outcomes)))
             # resolve the awaitable facade: waiters are TransferWaiter objects (no user code
             # runs in _resolve), so setting them under the lock is safe and race-free
             for waiter in cls._tx_waiters.pop(outcome.tx_id, ()):
@@ -1957,64 +1965,81 @@ class DownloadService:
     @classmethod
     def _monitor_tx(cls):
         while True:
-            now = time.time()
+            try:
+                now = time.time()
 
-            # Per-receiver budget enforcement runs OUTSIDE _tx_lock: finalizing a
-            # budget-failed receiver fires user callbacks (downloaded_to_one/all), which must
-            # never run under the global lock. A budget failure recorded here flips
-            # is_finished() so the classification pass below resolves the tx immediately.
-            with cls._tx_lock:
-                budget_txs = [tx for tx in cls._tx_table.values() if tx.has_receiver_budgets]
-            for tx in budget_txs:
+                # Per-receiver budget enforcement runs OUTSIDE _tx_lock: finalizing a
+                # budget-failed receiver fires user callbacks (downloaded_to_one/all), which must
+                # never run under the global lock. A budget failure recorded here flips
+                # is_finished() so the classification pass below resolves the tx immediately.
                 with cls._tx_lock:
-                    # dead or settling tx: skip (begin_op makes the table check binding)
-                    live = cls._tx_table.get(tx.tid) is tx and tx.begin_op()
-                if not live:
-                    continue
+                    budget_txs = [tx for tx in cls._tx_table.values() if tx.has_receiver_budgets]
+                for tx in budget_txs:
+                    with cls._tx_lock:
+                        # dead or settling tx: skip (begin_op makes the table check binding)
+                        live = cls._tx_table.get(tx.tid) is tx and tx.begin_op()
+                    if not live:
+                        continue
+                    try:
+                        tx.enforce_receiver_budgets(now)
+                    except Exception as ex:
+                        cls._logger.error(
+                            f"error enforcing receiver budgets for tx {tx.tid}: {secure_format_exception(ex)}"
+                        )
+                    finally:
+                        tx.end_op()
+
+                expired_tx = []
+                finished_tx = []
+                with cls._tx_lock:
+                    for tid, tx in cls._tx_table.items():
+                        assert isinstance(tx, _Transaction)
+
+                        # check whether all refs are done
+                        if tx.is_finished():
+                            finished_tx.append(tx)
+                        elif now - tx.last_active_time > tx.timeout:
+                            expired_tx.append(tx)
+
+                    for tx in expired_tx:
+                        assert isinstance(tx, _Transaction)
+                        cls._delete_tx(tx)
+
+                    for tx in finished_tx:
+                        cls._delete_tx(tx, tombstone_finished_refs=True)
+
+                    try:
+                        cls._expire_finished_refs(now)
+                    except Exception as ex:
+                        if cls._logger:
+                            cls._logger.error(f"error expiring finished refs: {secure_format_exception(ex)}")
+
                 try:
-                    tx.enforce_receiver_budgets(now)
+                    cls._expire_outcomes(now)
                 except Exception as ex:
-                    cls._logger.error(
-                        f"error enforcing receiver budgets for tx {tx.tid}: {secure_format_exception(ex)}"
-                    )
-                finally:
-                    tx.end_op()
+                    if cls._logger:
+                        cls._logger.error(f"error expiring transaction outcomes: {secure_format_exception(ex)}")
 
-            expired_tx = []
-            finished_tx = []
-            with cls._tx_lock:
-                for tid, tx in cls._tx_table.items():
-                    assert isinstance(tx, _Transaction)
+                try:
+                    cls._reap_termination_markers()
+                except Exception as ex:
+                    if cls._logger:
+                        cls._logger.error(f"error reaping termination markers: {secure_format_exception(ex)}")
 
-                    # check whether all refs are done
-                    if tx.is_finished():
-                        finished_tx.append(tx)
-                    elif now - tx.last_active_time > tx.timeout:
-                        expired_tx.append(tx)
-
-                for tx in expired_tx:
-                    assert isinstance(tx, _Transaction)
-                    cls._delete_tx(tx)
-
-                for tx in finished_tx:
-                    cls._delete_tx(tx, tombstone_finished_refs=True)
-
-                cls._expire_finished_refs(now)
-
-            cls._expire_outcomes(now)
-            cls._reap_termination_markers()
-
-            for tx in expired_tx:
-                tx.transaction_done(
-                    TransactionDoneStatus.TIMEOUT, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                )
-                cls._sync_termination_marker(tx)
-
-            for tx in finished_tx:
-                tx.transaction_done(
-                    TransactionDoneStatus.FINISHED, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                )
-                cls._sync_termination_marker(tx)
+                for done_status, txs in (
+                    (TransactionDoneStatus.TIMEOUT, expired_tx),
+                    (TransactionDoneStatus.FINISHED, finished_tx),
+                ):
+                    for tx in txs:
+                        try:
+                            tx.transaction_done(done_status, on_outcome=functools.partial(cls._record_outcome, tx=tx))
+                            cls._sync_termination_marker(tx)
+                        except Exception as ex:
+                            if cls._logger:
+                                cls._logger.error(f"error settling tx {tx.tid}: {secure_format_exception(ex)}")
+            except Exception as ex:
+                if cls._logger:
+                    cls._logger.error(f"error in transaction monitor tick: {secure_format_exception(ex)}")
 
             time.sleep(5.0)
 

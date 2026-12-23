@@ -68,3 +68,12 @@ class TestArrayDownloadableBasic:
 
         # Downloadable IS affected (this is expected - protection is at broadcast level)
         assert downloadable.base_obj["model"][0] == 999.0
+
+    def test_uses_configured_max_cache_bytes_when_omitted(self, monkeypatch):
+        from nvflare.fuel.f3.comm_config import CommConfigurator
+
+        monkeypatch.setattr(CommConfigurator, "get_streaming_max_cache_bytes", lambda self, default=None: 2048)
+        arrays = {"model": np.array([1.0, 2.0])}
+
+        assert ArrayDownloadable(arrays=arrays, max_chunk_size=1024).max_cache_bytes == 2048
+        assert ArrayDownloadable(arrays=arrays, max_chunk_size=1024, max_cache_bytes=0).max_cache_bytes == 0

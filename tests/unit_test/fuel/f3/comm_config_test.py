@@ -35,6 +35,27 @@ def test_streaming_max_blob_size_defaults_to_four_gib(configurator):
     assert configurator.get_streaming_max_blob_size() == 4 * 1024 * 1024 * 1024
 
 
+def test_streaming_max_cache_bytes_defaults_to_none(configurator, monkeypatch):
+    monkeypatch.delenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", raising=False)
+    assert configurator.get_streaming_max_cache_bytes() is None
+
+
+def test_streaming_max_cache_bytes_reads_site_config_and_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", raising=False)
+    (tmp_path / "comm_config.json").write_text('{"streaming_max_cache_bytes": 1024}')
+    ConfigService.reset()
+    CommConfigurator.reload_from_dir(str(tmp_path))
+    try:
+        assert CommConfigurator().get_streaming_max_cache_bytes() == 1024
+        monkeypatch.setenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", "2048")
+        ConfigService.reset()
+        CommConfigurator.reset()
+        assert CommConfigurator().get_streaming_max_cache_bytes() == 2048
+    finally:
+        ConfigService.reset()
+        CommConfigurator.reset()
+
+
 @pytest.mark.parametrize("initial", [None, 17])
 @pytest.mark.parametrize("updated", [None, 42])
 @pytest.mark.parametrize("environment", [None, 31])
