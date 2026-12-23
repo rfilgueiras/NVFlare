@@ -13,19 +13,23 @@
 # limitations under the License.
 
 from hashlib import sha256
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import msgpack
 import pytest
 
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey
 from nvflare.fuel.f3.comm_error import CommError
 from nvflare.fuel.f3.connection import ConnState
 from nvflare.fuel.f3.drivers.connector_info import Mode
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.endpoint import Endpoint, EndpointState
 from nvflare.fuel.f3.sfm.conn_manager import ConnManager
-from nvflare.fuel.f3.sfm.constants import HandshakeKeys
+from nvflare.fuel.f3.sfm.constants import FLARE_PROTOCOL_VERSION, HandshakeKeys, Types
+from nvflare.fuel.f3.sfm.prefix import PREFIX_LEN, Prefix
+from nvflare.fuel.f3.streaming.stream_const import STREAM_CHANNEL, STREAM_DATA_TOPIC
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup
 
 
@@ -200,3 +204,235 @@ def test_monitor_failure_does_not_stop_notification_delivery():
     manager.close_connection(connection.conn)
 
     assert notifications == [EndpointState.READY, EndpointState.DISCONNECTED]
+
+
+def _make_frame(frame_type: int, app_id: int, headers=None, payload: bytes = b"") -> bytes:
+    header_bytes = msgpack.packb(headers) if headers is not None else b""
+    prefix = Prefix(0, 0, frame_type, 0, 0, app_id, 1, 0)
+    prefix.header_len = len(header_bytes)
+    prefix.length = PREFIX_LEN + len(header_bytes) + len(payload)
+    buf = bytearray(prefix.length)
+    prefix.to_buffer(buf, 0)
+    if header_bytes:
+        buf[PREFIX_LEN : PREFIX_LEN + len(header_bytes)] = header_bytes
+    if payload:
+        buf[PREFIX_LEN + len(header_bytes) :] = payload
+    return bytes(buf)
+
+
+def test_stream_data_frames_dispatch_in_strict_fifo_order():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        manager.update_endpoint(sfm_conn, {HandshakeKeys.ENDPOINT_NAME: "site-1"})
+
+        count = 40
+        received = []
+        active = 0
+        max_active = 0
+        state_lock = Lock()
+        done = Event()
+        first_entered = Event()
+        release_first = Event()
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                nonlocal active, max_active
+                seq = message.headers["seq"]
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    if seq == 0:
+                        first_entered.set()
+                        assert release_first.wait(WAIT_TIMEOUT)
+                    sfm_conn.send_data(app_id, 1, {"reply": seq}, b"ok")
+                    with state_lock:
+                        received.append(seq)
+                        if len(received) == count:
+                            done.set()
+                finally:
+                    with state_lock:
+                        active -= 1
+
+        manager.register_message_receiver(1, _Receiver())
+
+        for seq in range(count):
+            headers = {
+                MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                "seq": seq,
+            }
+            manager.process_frame(sfm_conn, _make_frame(Types.DATA, 1, headers=headers))
+            if seq == 0:
+                assert first_entered.wait(WAIT_TIMEOUT)
+
+        release_first.set()
+        assert done.wait(WAIT_TIMEOUT)
+        assert received == list(range(count))
+        assert max_active == 1
+        assert sfm_conn.conn.send_frame.call_count == count
+    finally:
+        manager.stop()
+
+
+def test_non_stream_frame_does_not_deadlock_behind_stream_frame():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        manager.update_endpoint(sfm_conn, {HandshakeKeys.ENDPOINT_NAME: "site-1"})
+
+        stream_entered = Event()
+        release_stream = Event()
+        second_stream_done = Event()
+        reply_done = Event()
+        order = []
+        order_lock = Lock()
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                kind = message.headers["kind"]
+                if kind == "stream-0":
+                    stream_entered.set()
+                    assert release_stream.wait(WAIT_TIMEOUT)
+                    with order_lock:
+                        order.append(kind)
+                elif kind == "reply":
+                    with order_lock:
+                        order.append(kind)
+                    release_stream.set()
+                    reply_done.set()
+                elif kind == "stream-1":
+                    with order_lock:
+                        order.append(kind)
+                    second_stream_done.set()
+
+        manager.register_message_receiver(1, _Receiver())
+
+        manager.process_frame(
+            sfm_conn,
+            _make_frame(
+                Types.DATA,
+                1,
+                headers={
+                    MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                    MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                    "kind": "stream-0",
+                },
+            ),
+        )
+        assert stream_entered.wait(WAIT_TIMEOUT)
+
+        manager.process_frame(
+            sfm_conn,
+            _make_frame(
+                Types.DATA,
+                1,
+                headers={
+                    MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                    MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                    "kind": "stream-1",
+                },
+            ),
+        )
+        manager.process_frame(
+            sfm_conn,
+            _make_frame(
+                Types.DATA, 1, headers={MessageHeaderKey.CHANNEL: "rpc", MessageHeaderKey.TOPIC: "r", "kind": "reply"}
+            ),
+        )
+
+        assert reply_done.wait(WAIT_TIMEOUT)
+        assert second_stream_done.wait(WAIT_TIMEOUT)
+        assert order == ["reply", "stream-0", "stream-1"]
+    finally:
+        manager.stop()
+
+
+def test_ordered_stream_frame_error_does_not_stall_queue():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        manager.update_endpoint(sfm_conn, {HandshakeKeys.ENDPOINT_NAME: "site-1"})
+
+        received = []
+        done = Event()
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                seq = message.headers["seq"]
+                if seq == 0:
+                    raise RuntimeError("boom")
+                received.append(seq)
+                if seq == 2:
+                    done.set()
+
+        manager.register_message_receiver(1, _Receiver())
+
+        for seq in range(3):
+            manager.process_frame(
+                sfm_conn,
+                _make_frame(
+                    Types.DATA,
+                    1,
+                    headers={
+                        MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                        MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                        "seq": seq,
+                    },
+                ),
+            )
+
+        assert done.wait(WAIT_TIMEOUT)
+        assert received == [1, 2]
+    finally:
+        manager.stop()
+
+
+def test_stream_data_waits_for_ready_handshake_on_same_connection():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        received = []
+        done = Event()
+        ready_entered = Event()
+        release_ready = Event()
+        orig_update = manager.update_endpoint
+
+        def paused_update(conn, data):
+            ready_entered.set()
+            assert release_ready.wait(WAIT_TIMEOUT)
+            orig_update(conn, data)
+
+        manager.update_endpoint = paused_update
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                received.append(message.headers["seq"])
+                done.set()
+
+        manager.register_message_receiver(1, _Receiver())
+
+        ready_payload = msgpack.packb(
+            {
+                HandshakeKeys.ENDPOINT_NAME: "site-1",
+                HandshakeKeys.FLARE_PROTOCOL: FLARE_PROTOCOL_VERSION,
+            }
+        )
+        manager.process_frame(sfm_conn, _make_frame(Types.READY, 0, payload=ready_payload))
+        assert ready_entered.wait(WAIT_TIMEOUT)
+
+        manager.process_frame(
+            sfm_conn,
+            _make_frame(
+                Types.DATA,
+                1,
+                headers={MessageHeaderKey.CHANNEL: STREAM_CHANNEL, MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC, "seq": 0},
+            ),
+        )
+        release_ready.set()
+
+        assert done.wait(WAIT_TIMEOUT)
+        assert received == [0]
+    finally:
+        manager.stop()
