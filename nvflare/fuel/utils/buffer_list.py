@@ -26,9 +26,6 @@ class BufferList:
     def __init__(self, buf_list: list):
         self.buf_list = buf_list
         self.start_offset = 0
-        self._hint_idx = 0
-        self._hint_offset = 0
-        self._hint_buf = None
 
     def get_size(self):
 
@@ -49,29 +46,23 @@ class BufferList:
         self.buf_list.append(buf)
 
     def read(self, start: int, end: int):
+        if start < 0:
+            raise ValueError(f"start must be non-negative, got {start}")
+        if end < start:
+            raise ValueError(f"end {end} must not be less than start {start}")
         buf_list = self.buf_list
         if not buf_list:
             return None
-        n = len(buf_list)
-
-        idx = self._hint_idx
-        view_start = self._hint_offset
-        if idx >= n or buf_list[idx] is not self._hint_buf or start < view_start:
-            idx = 0
-            view_start = 0
 
         buffer = None
         buf_view = None
+        view_start = 0
         pos = 0
         try:
-            while idx < n:
-                view = buf_list[idx]
+            for view in buf_list:
                 view_end = view_start + len(view)
 
                 if view_start <= start < view_end and end <= view_end:
-                    self._hint_idx = idx
-                    self._hint_offset = view_start
-                    self._hint_buf = view
                     return view[start - view_start : end - view_start]
 
                 buf_start = start + pos
@@ -80,24 +71,17 @@ class BufferList:
                     if buffer is None:
                         buffer = bytearray(end - start)
                         buf_view = memoryview(buffer)
-                        self._hint_idx = idx
-                        self._hint_offset = view_start
-                        self._hint_buf = view
 
                     remaining = min(end, view_end) - buf_start
                     view_pos = buf_start - view_start
                     src = view if isinstance(view, memoryview) else memoryview(view)
                     buf_view[pos : pos + remaining] = src[view_pos : view_pos + remaining]
-                    pos = pos + remaining
+                    pos += remaining
 
                     if view_end >= end:
-                        self._hint_idx = idx
-                        self._hint_offset = view_start
-                        self._hint_buf = view
                         break
 
                 view_start = view_end
-                idx += 1
         finally:
             if buf_view is not None:
                 buf_view.release()
@@ -162,9 +146,6 @@ class BufferList:
         if discard_count:
             del self.buf_list[:discard_count]
             self.start_offset += discarded_size
-            self._hint_idx = 0
-            self._hint_offset = 0
-            self._hint_buf = None
 
     def flatten(self):
 
