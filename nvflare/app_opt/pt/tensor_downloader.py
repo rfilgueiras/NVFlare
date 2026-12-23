@@ -29,6 +29,7 @@ from nvflare.app_common.utils.tensor_disk_offload_context import (
     TensorDiskOffloadContext,
 )
 from nvflare.fuel.f3.cellnet.cell import Cell
+from nvflare.fuel.f3.comm_config import CommConfigurator
 from nvflare.fuel.f3.streaming.cacheable import CacheableObject, ItemConsumer
 from nvflare.fuel.f3.streaming.download_service import download_object
 from nvflare.fuel.f3.streaming.obj_downloader import ObjectDownloader
@@ -65,14 +66,16 @@ def _serialize_tensor(key: str, tensor: torch.Tensor) -> bytes:
 class TensorDownloadable(CacheableObject):
     """Downloadable over a dict of tensors or disk-backed lazy tensor refs."""
 
-    def __init__(self, tensors: dict, max_chunk_size: int):
+    def __init__(self, tensors: dict, max_chunk_size: int, max_cache_bytes: Optional[int] = None):
         self.size = len(tensors)
         self.keys = list(tensors.keys())
         self._prefetch_lock = threading.Lock()
         self._prefetch_futures = {}
         self._readers = {}
         self._released = False
-        super().__init__(tensors, max_chunk_size)
+        if max_cache_bytes is None:
+            max_cache_bytes = CommConfigurator().get_streaming_max_cache_bytes()
+        super().__init__(tensors, max_chunk_size, max_cache_bytes=max_cache_bytes)
         if any(isinstance(value, (_LazyRef, _TensorFileRef)) for value in tensors.values()):
             # Lazy refs are re-read from disk for each receiver. A shared chunk cache would
             # otherwise grow toward the model size when receivers progress at different speeds.
