@@ -56,7 +56,7 @@ _CHUNK_EXTERNALIZE_THRESHOLD = 64 * 1024
 
 
 def get_http_driver_for_cell(cell: Cell, listener: bool = False):
-    """Return an AioHttpDriver attached to a Cell's listener or backbone connector, if any."""
+    """Return an AioHttpDriver attached to a Cell's external listener or backbone connector, if any."""
     if cell is None:
         return None
     try:
@@ -67,13 +67,9 @@ def get_http_driver_for_cell(cell: Cell, listener: bool = False):
         candidates = []
         if listener:
             candidates.extend(core.ext_listeners.values())
-            if core.int_listener is not None:
-                candidates.append(core.int_listener)
         else:
             if getattr(core, "bb_ext_connector", None) is not None:
                 candidates.append(core.bb_ext_connector)
-            if getattr(core, "bb_int_connector", None) is not None:
-                candidates.append(core.bb_int_connector)
         for conn_data in candidates:
             info = connectors.get(conn_data.handle)
             if info is not None and isinstance(info.driver, AioHttpDriver):
@@ -352,6 +348,9 @@ class _Ref:
         # producer-served terminal statuses awaiting the receiver's confirmation; only
         # finalized (confirmed or legacy-served) statuses live in receiver_statuses
         self._pending_confirms = {}
+        self._pending_confirm_bytes = {}
+        self._http_blobs = {}
+        self._http_bytes_counted = set()
         # unconditional per-receiver liveness: receiver -> last activity timestamp,
         # updated on every request regardless of whether a progress_cb is configured -- so a
         # live receiver can no longer mask a stalled one behind the tx-wide last_active_time
@@ -361,6 +360,43 @@ class _Ref:
         self._receiver_progress = {}
         self._terminal_progress_state = None
         self._progress_lock = threading.Lock()
+
+    def register_http_blob(self, receiver: str, driver: Any, blob_id: str, total_bytes: int):
+        old = None
+        with self._progress_lock:
+            old = self._http_blobs.get(receiver)
+            self._http_blobs[receiver] = (driver, blob_id)
+            self._pending_confirm_bytes[receiver] = total_bytes
+        if old is not None:
+            old_driver, old_blob_id = old
+            old_driver.release_blob(old_blob_id)
+
+    def is_active_http_blob(self, receiver: str, blob_id: str) -> bool:
+        with self._progress_lock:
+            cur = self._http_blobs.get(receiver)
+            return cur is not None and cur[1] == blob_id
+
+    def clear_http_blob(self, receiver: str, blob_id: str) -> None:
+        with self._progress_lock:
+            cur = self._http_blobs.get(receiver)
+            if cur is not None and cur[1] == blob_id:
+                self._http_blobs.pop(receiver, None)
+
+    def count_http_bytes_once(self, receiver: str, total_bytes: int) -> None:
+        should_count = False
+        with self._progress_lock:
+            if receiver not in self._http_bytes_counted:
+                self._http_bytes_counted.add(receiver)
+                should_count = True
+        if should_count:
+            self.tx.add_total_bytes(total_bytes)
+
+    def release_http_blobs(self) -> None:
+        with self._progress_lock:
+            blobs = list(self._http_blobs.values())
+            self._http_blobs.clear()
+        for driver, blob_id in blobs:
+            _invoke_cb_safely(self.tx.logger, f"release HTTP blob {blob_id}", driver.release_blob, blob_id)
 
     def mark_active(self):
         self.tx.mark_active()
@@ -476,7 +512,8 @@ class _Ref:
             return False
         accepted = self._finalize_receiver(to_receiver, status, require_pending=True, nonce=nonce)
         if accepted:
-            # the receiver's truth is the terminal progress state for this receiver
+            with self._progress_lock:
+                bytes_delta = self._pending_confirm_bytes.pop(to_receiver, 0)
             self.emit_progress(
                 receiver_id=to_receiver,
                 state=(
@@ -484,6 +521,7 @@ class _Ref:
                     if status == DownloadStatus.SUCCESS
                     else TransferProgressState.FAILED
                 ),
+                bytes_delta=bytes_delta if status == DownloadStatus.SUCCESS else 0,
                 force=True,
             )
         return accepted
@@ -1092,6 +1130,7 @@ class _Transaction:
             # in the verdict or the callbacks can pin the sources in memory; each
             # release is guarded so one raising release() cannot skip its siblings
             for ref in refs:
+                _invoke_cb_safely(self.logger, f"release HTTP blobs of ref for tx {self.tid}", ref.release_http_blobs)
                 _invoke_cb_safely(self.logger, f"release of {type(ref.obj)} for tx {self.tid}", ref.obj.release)
 
             # PHASE: recording -- runs last and cannot raise: the fallback is direct
@@ -2001,21 +2040,26 @@ class DownloadService:
             ref.emit_progress(receiver_id=requester, state=TransferProgressState.ACTIVE)
 
             expect_confirm = bool(payload.get(_PropKey.CONFIRM_CAPABLE)) and _receiver_confirm_enabled()
-            confirm_lock = threading.Lock()
-            confirm_state = {"nonce": None, "failed": False}
+            confirm_nonce = None
+            if expect_confirm:
+                confirm_nonce = ref.obj_served(requester, status=DownloadStatus.FAILED, expect_confirm=True)
+                if confirm_nonce is None:
+                    return make_reply(ReturnCode.OK, body={"supported": False})
+
+            blob_id_box = [None]
 
             def _on_done(ok: bool) -> None:
+                bid = blob_id_box[0]
+                if bid is not None and not ref.is_active_http_blob(requester, bid):
+                    return
+                if bid is not None:
+                    ref.clear_http_blob(requester, bid)
                 if ok:
-                    tx.add_total_bytes(total_bytes)
+                    ref.count_http_bytes_once(requester, total_bytes)
                 if expect_confirm:
                     if ok:
                         return
-                    with confirm_lock:
-                        nonce = confirm_state["nonce"]
-                        if nonce is None:
-                            confirm_state["failed"] = True
-                            return
-                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, nonce):
+                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, confirm_nonce):
                         cls._finish_transaction_if_complete(tx)
                     return
                 ref.obj_served(
@@ -2042,8 +2086,16 @@ class DownloadService:
                     keep_alive=keep_alive,
                 )
             except Exception as ex:
+                if confirm_nonce is not None:
+                    with ref._progress_lock:
+                        pending = ref._pending_confirms.get(requester)
+                        if pending is not None and pending[1] == confirm_nonce:
+                            ref._pending_confirms.pop(requester, None)
                 cls._logger.warning(f"failed to register HTTP blob grant: {secure_format_exception(ex)}")
                 return make_reply(ReturnCode.OK, body={"supported": False})
+
+            blob_id_box[0] = blob_id
+            ref.register_http_blob(requester, driver, blob_id, total_bytes)
 
             body = {
                 "supported": True,
@@ -2054,18 +2106,8 @@ class DownloadService:
                 "path": f"/{BLOB_PATH}",
             }
             if expect_confirm:
-                confirm_nonce = ref.obj_served(requester, status=DownloadStatus.FAILED, expect_confirm=True)
-                failed_early = False
-                with confirm_lock:
-                    confirm_state["nonce"] = confirm_nonce
-                    failed_early = confirm_state["failed"]
-                if failed_early and confirm_nonce:
-                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, confirm_nonce):
-                        cls._finish_transaction_if_complete(tx)
-                    return make_reply(ReturnCode.OK, body={"supported": False})
-                if confirm_nonce:
-                    body[_PropKey.CONFIRM_EXPECTED] = True
-                    body[_PropKey.CONFIRM_NONCE] = confirm_nonce
+                body[_PropKey.CONFIRM_EXPECTED] = True
+                body[_PropKey.CONFIRM_NONCE] = confirm_nonce
 
             return make_reply(ReturnCode.OK, body=body)
         finally:

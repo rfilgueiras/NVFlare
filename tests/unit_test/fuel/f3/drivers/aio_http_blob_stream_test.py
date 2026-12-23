@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import json
 import os
+import struct
+import time
 import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,16 +27,28 @@ import torch
 from aiohttp import web
 from safetensors.torch import load as st_load
 
+from nvflare.apis.signal import Signal
+from nvflare.app_opt.pt import tensor_downloader as td_mod
 from nvflare.app_opt.pt.tensor_downloader import (
+    MAX_SAFETENSORS_HEADER_BYTES,
     TensorDownloadable,
     _build_safetensors_segments,
     _load_safetensors_zero_copy,
     _try_download_tensors_http,
 )
 from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
+from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.utils import new_cell_message
 from nvflare.fuel.f3.comm_config import CommConfigurator
-from nvflare.fuel.f3.drivers.aio_http_driver import BLOB_GRANT_HEADER, BLOB_PATH, AioHttpDriver, download_blob_to_buffer
+from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.drivers.aio_http_driver import (
+    BLOB_GRANT_HEADER,
+    BLOB_PATH,
+    MAX_BLOB_PARTS,
+    AioHttpDriver,
+    download_blob_to_buffer,
+    validate_blob_params,
+)
 from nvflare.fuel.f3.streaming import download_service as ds_mod
 from nvflare.fuel.f3.streaming.download_service import DownloadService, DownloadStatus, _PropKey
 
@@ -43,6 +58,19 @@ def _start_blob_app(driver: AioHttpDriver):
     app.router.add_get(f"/{BLOB_PATH}/{{blob_id}}", driver._blob_handler)
     app.router.add_get(f"/{BLOB_PATH}/{{blob_id}}/{{part_idx}}", driver._blob_handler)
     return app
+
+
+def _wait_for(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("timed out waiting for callback")
+        time.sleep(0.01)
+
+
+def _pack_st(header_obj, body: bytes = b"") -> bytearray:
+    hb = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    return bytearray(struct.pack("<Q", len(hb)) + hb + body)
 
 
 def test_blob_grant_auth_and_lifecycle():
@@ -75,20 +103,25 @@ def test_blob_grant_auth_and_lifecycle():
 
                 buf = await download_blob_to_buffer(base, bid, grant, len(data), num_parts=1)
                 assert bytes(buf) == data
-                assert done == [True]
+                _wait_for(lambda: done == [True])
 
                 async with sess.get(f"{base}/{BLOB_PATH}/{bid}", headers={BLOB_GRANT_HEADER: grant}) as r:
                     assert r.status == 404
 
                 done_exp = []
-                bid_e, grant_e = driver.register_blob([memoryview(data)], len(data), ttl=0.05, on_done=done_exp.append)
+                bid_e, _ = driver.register_blob([memoryview(data)], len(data), ttl=0.05, on_done=done_exp.append)
                 await asyncio.sleep(0.1)
-                async with sess.get(f"{base}/{BLOB_PATH}/{bid_e}", headers={BLOB_GRANT_HEADER: grant_e}) as r:
-                    assert r.status == 404
-                assert done_exp == [False]
+                driver.purge_expired_blobs()
+                assert bid_e not in driver._blobs
+                _wait_for(lambda: done_exp == [False])
 
                 with pytest.raises(ValueError, match="exceeds limit"):
                     driver.register_blob([memoryview(data)], len(data), ttl=10.0, max_bytes=16)
+
+                driver.max_blob_bytes = 16
+                with pytest.raises(ValueError, match="exceeds limit"):
+                    driver.register_blob([memoryview(data)], len(data), ttl=10.0, max_bytes=4096)
+                driver.max_blob_bytes = 16 * 1024 * 1024 * 1024
 
                 bid_big, grant_big = driver.register_blob([memoryview(data)], len(data), ttl=10.0)
                 driver.max_blob_bytes = 16
@@ -98,6 +131,84 @@ def test_blob_grant_auth_and_lifecycle():
                 driver.max_blob_bytes = 16 * 1024 * 1024 * 1024
         finally:
             await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_blob_redirect_does_not_leak_grant():
+    async def run():
+        leaked = []
+
+        async def trap_handler(request):
+            leaked.append(request.headers.get(BLOB_GRANT_HEADER))
+            return web.Response(text="secret")
+
+        trap_app = web.Application()
+        trap_app.router.add_get("/steal", trap_handler)
+        trap_runner = web.AppRunner(trap_app, access_log=None)
+        await trap_runner.setup()
+        trap_site = web.TCPSite(trap_runner, "127.0.0.1", 0)
+        await trap_site.start()
+        trap_port = trap_site._server.sockets[0].getsockname()[1]
+
+        async def redirect_handler(_request):
+            raise web.HTTPFound(location=f"http://127.0.0.1:{trap_port}/steal")
+
+        redir_app = web.Application()
+        redir_app.router.add_get(f"/{BLOB_PATH}/abc123", redirect_handler)
+        redir_runner = web.AppRunner(redir_app, access_log=None)
+        await redir_runner.setup()
+        redir_site = web.TCPSite(redir_runner, "127.0.0.1", 0)
+        await redir_site.start()
+        redir_port = redir_site._server.sockets[0].getsockname()[1]
+
+        try:
+            with pytest.raises(RuntimeError, match="HTTP 302"):
+                await download_blob_to_buffer(
+                    f"http://127.0.0.1:{redir_port}", "abc123", "SECRET_TOKEN", 16, num_parts=1
+                )
+            assert leaked == []
+        finally:
+            await redir_runner.cleanup()
+            await trap_runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_validate_blob_params_bounds():
+    validate_blob_params("abc_DEF-012", 0, 1, max_bytes=16)
+    for bad_id in ("", "../evil", "a/b", "a?x=1", "a#frag", 123):
+        with pytest.raises(ValueError, match="blob_id"):
+            validate_blob_params(bad_id, 16, 1, max_bytes=1024)
+    for bad_size in (-1, 1025, True, 4.0, "16"):
+        with pytest.raises(ValueError, match="total_bytes"):
+            validate_blob_params("ok", bad_size, 1, max_bytes=1024)
+    for bad_parts in (0, -1, MAX_BLOB_PARTS + 1, True, 1.0):
+        with pytest.raises(ValueError, match="num_parts"):
+            validate_blob_params("ok", 16, bad_parts, max_bytes=1024)
+
+
+def test_shutdown_isolates_raising_blob_callbacks_and_rejects_late_register():
+    async def run():
+        driver = AioHttpDriver()
+        called = []
+
+        def bad_cb(_ok):
+            called.append("bad")
+            raise RuntimeError("boom")
+
+        def good_cb(ok):
+            called.append(("good", ok))
+
+        data = b"abcd"
+        driver.register_blob([memoryview(data)], 4, ttl=30.0, on_done=bad_cb)
+        driver.register_blob([memoryview(data)], 4, ttl=30.0, on_done=good_cb)
+        await driver._async_shutdown()
+        assert driver.stop_event.done()
+        _wait_for(lambda: "bad" in called and ("good", False) in called)
+
+        with pytest.raises(RuntimeError, match="stopping"):
+            driver.register_blob([memoryview(data)], 4, ttl=30.0)
 
     asyncio.run(run())
 
@@ -133,7 +244,7 @@ def test_blob_multipart_reassembly_and_replay_rejection():
                         async with sess.get(f"{base}/{BLOB_PATH}/{bid}/0", headers={BLOB_GRANT_HEADER: grant}) as r2:
                             assert r2.status == 403
                 assert b"".join(parts) == data
-                assert done == [True]
+                _wait_for(lambda: done == [True])
 
             done2 = []
             bid2, grant2 = driver.register_blob(
@@ -145,7 +256,7 @@ def test_blob_multipart_reassembly_and_replay_rejection():
             )
             buf = await download_blob_to_buffer(base, bid2, grant2, len(data), num_parts=4, chunk_bytes=512)
             assert bytes(buf) == data
-            assert done2 == [True]
+            _wait_for(lambda: done2 == [True])
         finally:
             await runner.cleanup()
 
@@ -155,6 +266,7 @@ def test_blob_multipart_reassembly_and_replay_rejection():
 def test_safetensors_zero_copy_mixed_dtypes_alignment_and_interop():
     torch.manual_seed(123)
     src = {
+        "scalar": torch.tensor(3.5, dtype=torch.float32),
         "f64": torch.randn(5, dtype=torch.float64),
         "f32": torch.randn(128, 7, dtype=torch.float32),
         "u8_odd": torch.tensor([1, 2, 3], dtype=torch.uint8),
@@ -186,86 +298,263 @@ def test_safetensors_zero_copy_mixed_dtypes_alignment_and_interop():
     assert zc["f32_after_odd"][0].item() == 999.0
 
 
-def test_try_download_tensors_http_fallbacks(monkeypatch):
+def test_safetensors_rejects_malformed_headers_and_keys():
+    assert _build_safetensors_segments({"__metadata__": torch.ones(1)}) is None
+    assert _build_safetensors_segments({1: torch.ones(1)}) is None
+
+    with pytest.raises(ValueError, match="exceeds"):
+        _load_safetensors_zero_copy(bytearray(struct.pack("<Q", MAX_SAFETENSORS_HEADER_BYTES + 1)))
+
+    with pytest.raises(ValueError, match="JSON object"):
+        _load_safetensors_zero_copy(_pack_st([1, 2, 3]))
+
+    with pytest.raises(ValueError, match="overlapping"):
+        _load_safetensors_zero_copy(
+            _pack_st(
+                {
+                    "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+                    "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]},
+                },
+                b"\x00" * 12,
+            )
+        )
+
+    for bad_offsets in ([0.0, 4.0], [True, 4], [0, 4.0]):
+        with pytest.raises(ValueError, match="data_offsets"):
+            _load_safetensors_zero_copy(
+                _pack_st({"a": {"dtype": "F32", "shape": [1], "data_offsets": bad_offsets}}, b"\x00" * 4)
+            )
+
+    for bad_shape in ([-1], [True], [1.0]):
+        with pytest.raises(ValueError, match="shape"):
+            _load_safetensors_zero_copy(
+                _pack_st({"a": {"dtype": "F32", "shape": bad_shape, "data_offsets": [0, 4]}}, b"\x00" * 4)
+            )
+
+
+def test_try_download_tensors_http_fallbacks_and_progress(monkeypatch):
     cell = MagicMock()
+    cell.core_cell = SimpleNamespace(root_url="http://127.0.0.1:8002")
+    assert _try_download_tensors_http("site-2", "r1", 5.0, cell, False, False, None, None, {}) is None
+
     cell.core_cell = SimpleNamespace(root_url="tcp://127.0.0.1:8002")
-    assert _try_download_tensors_http("server", "r1", 5.0, cell, False, False, None, None, {}) is None
+    assert _try_download_tensors_http(FQCN.ROOT_SERVER, "r1", 5.0, cell, False, False, None, None, {}) is None
 
     cell.core_cell = SimpleNamespace(root_url="http://127.0.0.1:8002")
     monkeypatch.setattr(CommConfigurator, "get_tensor_http_blob_stream", lambda self, default=True: False)
-    assert _try_download_tensors_http("server", "r1", 5.0, cell, False, False, None, None, {}) is None
+    assert _try_download_tensors_http(FQCN.ROOT_SERVER, "r1", 5.0, cell, False, False, None, None, {}) is None
+
+    int_driver = AioHttpDriver()
+    int_driver.app = object()
+    core_int = SimpleNamespace(
+        ext_listeners={},
+        int_listener=SimpleNamespace(handle="int"),
+        bb_ext_connector=None,
+        bb_int_connector=SimpleNamespace(handle="int"),
+        communicator=SimpleNamespace(
+            conn_manager=SimpleNamespace(connectors={"int": SimpleNamespace(driver=int_driver)})
+        ),
+    )
+    assert ds_mod.get_http_driver_for_cell(SimpleNamespace(core_cell=core_int), listener=True) is None
+    assert ds_mod.get_http_driver_for_cell(SimpleNamespace(core_cell=core_int), listener=False) is None
+
+    async def run_abort_and_progress():
+        context = AioContext("blob_prog_test")
+        context.loop = asyncio.get_running_loop()
+        context.ready.set()
+        driver = AioHttpDriver()
+        driver.aio_context = context
+        app = _start_blob_app(driver)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        src = {"w": torch.arange(8, dtype=torch.float32)}
+        segs, total, _ = _build_safetensors_segments(src)
+        bid, grant = driver.register_blob(segs, total, ttl=30.0)
+
+        monkeypatch.setattr(CommConfigurator, "get_tensor_http_blob_stream", lambda self, default=True: True)
+        monkeypatch.setattr(CommConfigurator, "get_tensor_http_blob_parts", lambda self, default=1: 1)
+        monkeypatch.setattr(td_mod, "get_http_driver_for_cell", lambda _cell, listener=False: driver)
+        monkeypatch.setattr(td_mod, "_receiver_confirm_enabled", lambda: False)
+
+        fake_cell = MagicMock()
+        fake_cell.core_cell = SimpleNamespace(root_url=f"http://127.0.0.1:{port}")
+        fake_cell.send_request.return_value = new_cell_message(
+            headers={MessageHeaderKey.RETURN_CODE: ReturnCode.OK},
+            payload={"supported": True, "blob_id": bid, "grant": grant, "total_bytes": total, "parts": 1},
+        )
+        events = []
+        try:
+            err, got = await asyncio.to_thread(
+                _try_download_tensors_http,
+                FQCN.ROOT_SERVER,
+                "r1",
+                5.0,
+                fake_cell,
+                False,
+                False,
+                None,
+                None,
+                {},
+                lambda **kw: events.append(kw),
+            )
+            assert err is None
+            assert torch.equal(got["w"], src["w"])
+            assert [e["state"] for e in events][0] == "start"
+            assert events[-1]["state"] == "completed" and events[-1]["bytes_done"] == total
+
+            sig = Signal()
+            sig.trigger("stop")
+            bid2, grant2 = driver.register_blob(segs, total, ttl=30.0)
+            fake_cell.send_request.return_value = new_cell_message(
+                headers={MessageHeaderKey.RETURN_CODE: ReturnCode.OK},
+                payload={"supported": True, "blob_id": bid2, "grant": grant2, "total_bytes": total, "parts": 1},
+            )
+            abort_events = []
+            err2, got2 = await asyncio.to_thread(
+                _try_download_tensors_http,
+                FQCN.ROOT_SERVER,
+                "r2",
+                5.0,
+                fake_cell,
+                False,
+                False,
+                sig,
+                None,
+                {},
+                lambda **kw: abort_events.append(kw),
+            )
+            assert err2 == "stop" and got2 is None
+            assert abort_events[-1]["state"] == "aborted"
+            driver.release_blob(bid2)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run_abort_and_progress())
 
 
-def test_blob_grant_receiver_confirm_lifecycle(monkeypatch):
+def test_blob_grant_receiver_confirm_and_fanout_lifecycle(monkeypatch):
     DownloadService.shutdown()
     try:
         captured = {}
+        released = []
+        register_calls = []
 
         class FakeDriver:
             app = object()
 
             def register_blob(self, segments, total_bytes, ttl, num_parts=1, on_done=None, keep_alive=None):
-                captured["on_done"] = on_done
-                return "bid-1", "grant-1"
+                idx = len(register_calls) + 1
+                bid = f"bid-{idx}"
+                register_calls.append(bid)
+                captured[bid] = on_done
+                return bid, f"grant-{idx}"
+
+            def release_blob(self, blob_id):
+                released.append(blob_id)
 
         fake_cell = MagicMock()
-        monkeypatch.setattr(ds_mod, "get_http_driver_for_cell", lambda cell, listener=False: FakeDriver())
+        fake_driver = FakeDriver()
+        monkeypatch.setattr(ds_mod, "get_http_driver_for_cell", lambda cell, listener=False: fake_driver)
         monkeypatch.setattr(ds_mod, "_receiver_confirm_enabled", lambda: True)
 
-        tx1 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["site-a"])
-        rid1 = DownloadService.add_object(tx1, TensorDownloadable({"w": torch.ones(4)}, 1024))
-        req1 = new_cell_message(
-            headers={MessageHeaderKey.ORIGIN: "site-a"},
-            payload={_PropKey.REF_ID: rid1, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+        tx1 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=2, receiver_ids=["a", "b"])
+        dl1 = TensorDownloadable({"w": torch.ones(4)}, 1024)
+        rid1 = DownloadService.add_object(tx1, dl1)
+        reply_a1 = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "a"},
+                payload={_PropKey.REF_ID: rid1, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
         )
-        reply1 = DownloadService._handle_blob_grant(req1)
-        assert reply1.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
-        assert reply1.payload["supported"] is True
-        assert reply1.payload[_PropKey.CONFIRM_EXPECTED] is True
-        nonce1 = reply1.payload[_PropKey.CONFIRM_NONCE]
-        assert nonce1
+        reply_b = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "b"},
+                payload={_PropKey.REF_ID: rid1, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
+        )
+        assert reply_a1.payload["supported"] is True and reply_b.payload["supported"] is True
+        cached_blob = dl1._http_blob
+        assert cached_blob is not None
 
-        captured["on_done"](True)
+        reply_a2 = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "a"},
+                payload={_PropKey.REF_ID: rid1, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
+        )
+        assert reply_a1.payload["blob_id"] in released
+        assert dl1._http_blob is cached_blob
+
+        captured[reply_a1.payload["blob_id"]](False)
         assert DownloadService.get_transaction_info(tx1) is not None
 
-        stale = DownloadService._handle_confirm(rid1, "site-a", DownloadStatus.SUCCESS, "wrong-nonce")
+        captured[reply_a2.payload["blob_id"]](True)
+        assert DownloadService.get_transaction_info(tx1) is not None
+
+        stale = DownloadService._handle_confirm(rid1, "a", DownloadStatus.SUCCESS, "wrong-nonce")
         assert stale.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
         assert DownloadService.get_transaction_info(tx1) is not None
 
-        ok_reply = DownloadService._handle_confirm(rid1, "site-a", DownloadStatus.SUCCESS, nonce1)
-        assert ok_reply.get_header(MessageHeaderKey.RETURN_CODE) == ReturnCode.OK
+        DownloadService._handle_confirm(rid1, "a", DownloadStatus.SUCCESS, reply_a2.payload[_PropKey.CONFIRM_NONCE])
+        assert DownloadService.get_transaction_info(tx1) is not None
+
+        DownloadService._handle_confirm(rid1, "b", DownloadStatus.SUCCESS, reply_b.payload[_PropKey.CONFIRM_NONCE])
         assert DownloadService.get_transaction_info(tx1) is None
 
-        tx2 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["site-b"])
-        rid2 = DownloadService.add_object(tx2, TensorDownloadable({"w": torch.ones(4)}, 1024))
-        req2 = new_cell_message(
-            headers={MessageHeaderKey.ORIGIN: "site-b"},
-            payload={_PropKey.REF_ID: rid2, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+        tx_del = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["c"])
+        rid_del = DownloadService.add_object(tx_del, TensorDownloadable({"w": torch.ones(4)}, 1024))
+        reply_del = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "c"},
+                payload={_PropKey.REF_ID: rid_del, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
         )
-        reply2 = DownloadService._handle_blob_grant(req2)
-        assert reply2.payload["supported"] is True
-        captured["on_done"](False)
+        DownloadService.delete_transaction(tx_del)
+        assert reply_del.payload["blob_id"] in released
+
+        tx2 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["d"])
+        rid2 = DownloadService.add_object(tx2, TensorDownloadable({"w": torch.ones(4)}, 1024))
+        reply2 = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "d"},
+                payload={_PropKey.REF_ID: rid2, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
+        )
+        captured[reply2.payload["blob_id"]](False)
         assert DownloadService.get_transaction_info(tx2) is None
 
-        tx3 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["site-c"])
+        tx3 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["e"])
         rid3 = DownloadService.add_object(tx3, TensorDownloadable({"w": torch.ones(4)}, 1024))
-        req3 = new_cell_message(
-            headers={MessageHeaderKey.ORIGIN: "site-c"},
-            payload={_PropKey.REF_ID: rid3, "parts": 1},
+        reply3 = DownloadService._handle_blob_grant(
+            new_cell_message(headers={MessageHeaderKey.ORIGIN: "e"}, payload={_PropKey.REF_ID: rid3, "parts": 1})
         )
-        reply3 = DownloadService._handle_blob_grant(req3)
-        assert reply3.payload["supported"] is True
         assert _PropKey.CONFIRM_EXPECTED not in reply3.payload
-        captured["on_done"](True)
+        captured[reply3.payload["blob_id"]](True)
         assert DownloadService.get_transaction_info(tx3) is None
 
-        tx4 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["site-d"])
+        tx4 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["f"])
         rid4 = DownloadService.add_object(tx4, TensorDownloadable({}, 1024))
-        req4 = new_cell_message(
-            headers={MessageHeaderKey.ORIGIN: "site-d"},
-            payload={_PropKey.REF_ID: rid4, "parts": 1},
+        reply4 = DownloadService._handle_blob_grant(
+            new_cell_message(headers={MessageHeaderKey.ORIGIN: "f"}, payload={_PropKey.REF_ID: rid4, "parts": 1})
         )
-        reply4 = DownloadService._handle_blob_grant(req4)
         assert reply4.payload == {"supported": False}
+
+        tx5 = DownloadService.new_transaction(cell=fake_cell, timeout=60.0, num_receivers=1, receiver_ids=["g"])
+        rid5 = DownloadService.add_object(tx5, TensorDownloadable({"w": torch.ones(4)}, 1024))
+        ref5 = DownloadService._ref_table[rid5]
+        ref5.obj_downloaded("g", DownloadStatus.FAILED)
+        before_count = len(register_calls)
+        reply5 = DownloadService._handle_blob_grant(
+            new_cell_message(
+                headers={MessageHeaderKey.ORIGIN: "g"},
+                payload={_PropKey.REF_ID: rid5, "parts": 1, _PropKey.CONFIRM_CAPABLE: True},
+            )
+        )
+        assert reply5.payload == {"supported": False}
+        assert len(register_calls) == before_count
     finally:
         DownloadService.shutdown()
