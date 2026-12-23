@@ -147,6 +147,9 @@ class Externalizer:
 
     def __init__(self, manager: DatumManager):
         self.manager = manager
+        self._visited = set()
+        self._memo = {}
+        self._active = False
 
     def externalize(self, target: Any):
         """Recursively externalize leaf nodes without mutating the source containers.
@@ -157,7 +160,17 @@ class Externalizer:
         """
         if not self.manager:
             return target
-        return self._externalize(target, set(), {})[0]
+        if not isinstance(target, (dict, list)):
+            return self.manager.externalize(target)
+        if self._active:
+            return self._externalize(target, set(), {})[0]
+        self._active = True
+        try:
+            return self._externalize(target, self._visited, self._memo)[0]
+        finally:
+            self._visited.clear()
+            self._memo.clear()
+            self._active = False
 
     def _externalize(self, target: Any, visited: set, memo: dict):
         if not isinstance(target, (dict, list)):
