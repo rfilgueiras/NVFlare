@@ -29,7 +29,7 @@ from nvflare.fuel.f3.endpoint import Endpoint, EndpointState
 from nvflare.fuel.f3.sfm.conn_manager import ConnManager
 from nvflare.fuel.f3.sfm.constants import FLARE_PROTOCOL_VERSION, HandshakeKeys, Types
 from nvflare.fuel.f3.sfm.prefix import PREFIX_LEN, Prefix
-from nvflare.fuel.f3.streaming.stream_const import STREAM_CHANNEL, STREAM_DATA_TOPIC
+from nvflare.fuel.f3.streaming.stream_const import STREAM_CHANNEL, STREAM_DATA_TOPIC, StreamHeaderKey
 from tests.timing_utils import WAIT_TIMEOUT, ThreadGroup
 
 
@@ -434,5 +434,160 @@ def test_stream_data_waits_for_ready_handshake_on_same_connection():
 
         assert done.wait(WAIT_TIMEOUT)
         assert received == [0]
+    finally:
+        manager.stop()
+
+
+def test_close_connection_clears_queued_stream_frames():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        manager.update_endpoint(sfm_conn, {HandshakeKeys.ENDPOINT_NAME: "site-1"})
+
+        first_entered = Event()
+        release_first = Event()
+        received = []
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                seq = message.headers["seq"]
+                if seq == 0:
+                    first_entered.set()
+                    assert release_first.wait(WAIT_TIMEOUT)
+                received.append(seq)
+
+        manager.register_message_receiver(1, _Receiver())
+
+        for seq in range(3):
+            manager.process_frame(
+                sfm_conn,
+                _make_frame(
+                    Types.DATA,
+                    1,
+                    headers={
+                        MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                        MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                        MessageHeaderKey.ORIGIN: "site-1",
+                        StreamHeaderKey.STREAM_ID: 10,
+                        "seq": seq,
+                    },
+                ),
+            )
+            if seq == 0:
+                assert first_entered.wait(WAIT_TIMEOUT)
+
+        sfm_conn.conn.state = ConnState.CLOSED
+        manager.close_connection(sfm_conn.conn)
+        with sfm_conn.stream_lock:
+            assert sfm_conn.stream_queues == {}
+
+        release_first.set()
+        manager.stop()
+        assert received == [0]
+        assert sfm_conn.stream_queues == {}
+        assert sfm_conn.stream_dispatching == set()
+    finally:
+        release_first.set()
+        if not manager.stopped:
+            manager.stop()
+
+
+def test_separate_streams_do_not_head_of_line_block_and_clean_up_queues():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        manager.update_endpoint(sfm_conn, {HandshakeKeys.ENDPOINT_NAME: "site-1"})
+
+        stream_a_entered = Event()
+        release_stream_a = Event()
+        stream_b_done = Event()
+        ready_done = Event()
+        received = []
+        recv_lock = Lock()
+        orig_update = manager.update_endpoint
+
+        def track_update(conn, data):
+            orig_update(conn, data)
+            ready_done.set()
+
+        manager.update_endpoint = track_update
+
+        class _Receiver:
+            def process_message(self, endpoint, conn, app_id, message):
+                sid = message.headers[StreamHeaderKey.STREAM_ID]
+                seq = message.headers["seq"]
+                if sid == 10 and seq == 0:
+                    stream_a_entered.set()
+                    assert release_stream_a.wait(WAIT_TIMEOUT)
+                with recv_lock:
+                    received.append((sid, seq))
+                    if sid == 20 and seq == 1:
+                        stream_b_done.set()
+
+        manager.register_message_receiver(1, _Receiver())
+
+        manager.process_frame(
+            sfm_conn,
+            _make_frame(
+                Types.DATA,
+                1,
+                headers={
+                    MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                    MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                    MessageHeaderKey.ORIGIN: "site-1",
+                    StreamHeaderKey.STREAM_ID: 10,
+                    "seq": 0,
+                },
+            ),
+        )
+        assert stream_a_entered.wait(WAIT_TIMEOUT)
+
+        for seq in (0, 1):
+            manager.process_frame(
+                sfm_conn,
+                _make_frame(
+                    Types.DATA,
+                    1,
+                    headers={
+                        MessageHeaderKey.CHANNEL: STREAM_CHANNEL,
+                        MessageHeaderKey.TOPIC: STREAM_DATA_TOPIC,
+                        MessageHeaderKey.ORIGIN: "site-2",
+                        StreamHeaderKey.STREAM_ID: 20,
+                        "seq": seq,
+                    },
+                ),
+            )
+
+        ready_payload = msgpack.packb(
+            {
+                HandshakeKeys.ENDPOINT_NAME: "site-1",
+                HandshakeKeys.FLARE_PROTOCOL: FLARE_PROTOCOL_VERSION,
+            }
+        )
+        manager.process_frame(sfm_conn, _make_frame(Types.READY, 0, payload=ready_payload))
+
+        assert stream_b_done.wait(WAIT_TIMEOUT)
+        assert ready_done.wait(WAIT_TIMEOUT)
+        release_stream_a.set()
+        manager.stop()
+
+        assert [(sid, seq) for sid, seq in received if sid == 20] == [(20, 0), (20, 1)]
+        assert (10, 0) in received
+        assert sfm_conn.stream_queues == {}
+        assert sfm_conn.stream_dispatching == set()
+    finally:
+        release_stream_a.set()
+        if not manager.stopped:
+            manager.stop()
+
+
+def test_ping_runtime_error_not_swallowed_as_shutdown():
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        sfm_conn.send_heartbeat_async = Mock(side_effect=RuntimeError("can't start new thread"))
+
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            manager.process_frame(sfm_conn, _make_frame(Types.PING, 0))
     finally:
         manager.stop()
