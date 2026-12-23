@@ -16,6 +16,7 @@ import inspect
 import logging
 import os
 import sys
+import threading
 from enum import Enum
 from os.path import dirname, join
 from typing import Any, BinaryIO, Dict, Type, TypeVar, Union
@@ -24,7 +25,7 @@ import msgpack
 
 from nvflare.fuel.utils.class_loader import get_class_name, load_class
 from nvflare.fuel.utils.fobs.builtin_decomposers import BUILTIN_DECOMPOSERS, BUILTIN_TYPES
-from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumType
+from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumRef, DatumType
 from nvflare.fuel.utils.fobs.decomposer import (
     DataClassDecomposer,
     Decomposer,
@@ -60,6 +61,7 @@ MSGPACK_TYPES = (type(None), bool, int, float, str, bytes, bytearray, memoryview
 T = TypeVar("T")
 
 log = logging.getLogger(__name__)
+_registry_lock = threading.RLock()
 _decomposers: Dict[str, Decomposer] = {}
 _dot_handlers: Dict[int, Decomposer] = {}  # decomposers that handle Datum Object Types (DOT)
 _decomposers_registered = False
@@ -87,44 +89,48 @@ def register(decomposer: Union[Decomposer, Type[Decomposer]]) -> None:
         instance = decomposer
 
     name = get_class_name(instance.supported_type())
-    if name in _decomposers:
-        return
-
     if not isinstance(instance, Decomposer):
         log.error(f"Class {instance.__class__} is not a decomposer")
         return
 
-    _decomposers[name] = instance
-    for alias_type in instance.supported_aliases() or []:
-        alias_name = get_class_name(alias_type)
-        existing = _decomposers.get(alias_name)
-        if existing is not None and existing is not instance:
-            log.error(f"Duplicate registration for type {alias_name}: {type(existing)} and {type(instance)}")
-            continue
-        _decomposers[alias_name] = instance
+    with _registry_lock:
+        if name in _decomposers:
+            return
 
-    supported_dots = instance.supported_dots()
-    if supported_dots:
-        for d in supported_dots:
-            if not isinstance(d, int):
-                log.error(f"Bad DOT {d} - it must be a positive int but got {type(d)}")
+        _decomposers[name] = instance
+        for alias_type in instance.supported_aliases() or []:
+            alias_name = get_class_name(alias_type)
+            existing = _decomposers.get(alias_name)
+            if existing is not None and existing is not instance:
+                log.error(f"Duplicate registration for type {alias_name}: {type(existing)} and {type(instance)}")
                 continue
+            _decomposers[alias_name] = instance
 
-            if d <= 0:
-                log.error(f"Bad DOT {d} - it must be a positive int")
-                continue
+        supported_dots = instance.supported_dots()
+        if supported_dots:
+            for d in supported_dots:
+                if not isinstance(d, int):
+                    log.error(f"Bad DOT {d} - it must be a positive int but got {type(d)}")
+                    continue
 
-            h = _dot_handlers.get(d)
-            if h:
-                log.error(f"Duplicate registration for DOT {d}: {type(h)} and {type(instance)}")
-                continue
+                if d <= 0:
+                    log.error(f"Bad DOT {d} - it must be a positive int")
+                    continue
 
-            _dot_handlers[d] = instance
+                h = _dot_handlers.get(d)
+                if h:
+                    log.error(f"Duplicate registration for DOT {d}: {type(h)} and {type(instance)}")
+                    continue
+
+                _dot_handlers[d] = instance
 
 
 class Packer:
-    def __init__(self, manager: DatumManager):
+    def __init__(self, manager: DatumManager, externalize: bool = True):
         self.manager = manager
+        self.externalizer = Externalizer(manager) if (manager and externalize) else None
+        self.internalizer = Internalizer(manager) if manager else None
+        self.saw_datum_ref = False
         self.enum_decomposer_name = get_class_name(EnumTypeDecomposer)
         self.data_decomposer_name = get_class_name(DataClassDecomposer)
 
@@ -133,33 +139,38 @@ class Packer:
         if type(obj) in MSGPACK_TYPES:
             return obj
 
+        if self.externalizer is None and isinstance(obj, Datum):
+            raise ValueError("Datum requires an explicit DatumManager for serialization")
+
         type_name = get_class_name(obj.__class__)
-        if type_name not in _decomposers:
-            registered = False
-            if isinstance(obj, Enum):
-                if _enum_auto_registration:
-                    # Use register() directly to avoid adding to _type_name_whitelist;
-                    # auto-registered types are session-only and should not survive reset().
-                    register(EnumTypeDecomposer(type(obj)))
-                    registered = True
-            else:
-                if callable(obj) or (not hasattr(obj, "__dict__")):
-                    raise TypeError(f"{type(obj)} can't be serialized by FOBS without a decomposer")
-                if _data_auto_registration:
-                    # Use register() directly to avoid adding to _type_name_whitelist;
-                    # auto-registered types are session-only and should not survive reset().
-                    register(DataClassDecomposer(type(obj)))
-                    registered = True
+        decomposer = _decomposers.get(type_name)
+        if decomposer is None:
+            with _registry_lock:
+                decomposer = _decomposers.get(type_name)
+                if decomposer is None:
+                    registered = False
+                    if isinstance(obj, Enum):
+                        if _enum_auto_registration:
+                            # Use register() directly to avoid adding to _type_name_whitelist;
+                            # auto-registered types are session-only and should not survive reset().
+                            register(EnumTypeDecomposer(type(obj)))
+                            registered = True
+                    else:
+                        if callable(obj) or (not hasattr(obj, "__dict__")):
+                            raise TypeError(f"{type(obj)} can't be serialized by FOBS without a decomposer")
+                        if _data_auto_registration:
+                            # Use register() directly to avoid adding to _type_name_whitelist;
+                            # auto-registered types are session-only and should not survive reset().
+                            register(DataClassDecomposer(type(obj)))
+                            registered = True
 
-            if not registered:
-                return obj
-
-        decomposer = _decomposers[type_name]
+                    if not registered:
+                        return obj
+                    decomposer = _decomposers[type_name]
 
         decomposed = decomposer.decompose(obj, self.manager)
-        if self.manager:
-            externalizer = Externalizer(self.manager)
-            decomposed = externalizer.externalize(decomposed)
+        if self.externalizer:
+            decomposed = self.externalizer.externalize(decomposed)
 
         return {
             FOBS_TYPE: get_class_name(decomposer.supported_type()),
@@ -177,51 +188,56 @@ class Packer:
         # bypass the whitelist and BUILTIN_DECOMPOSERS checks below. This is intentional — only
         # explicitly registered decomposers are allowed, and registration is the trust grant.
         # The whitelist only gates the first deserialization of a type (before it is registered).
-        if type_name not in _decomposers:
-            registered = False
-            decomposer_name = obj.get(FOBS_DECOMPOSER)
+        decomposer = _decomposers.get(type_name)
+        if decomposer is None:
+            with _registry_lock:
+                decomposer = _decomposers.get(type_name)
+                if decomposer is None:
+                    registered = False
+                    decomposer_name = obj.get(FOBS_DECOMPOSER)
 
-            # For security reason, only builtin decomposers are allowed without registration
-            if decomposer_name and decomposer_name not in BUILTIN_DECOMPOSERS:
-                raise ValueError(f"Decomposer {decomposer_name} must be registered")
+                    # For security reason, only builtin decomposers are allowed without registration
+                    if decomposer_name and decomposer_name not in BUILTIN_DECOMPOSERS:
+                        raise ValueError(f"Decomposer {decomposer_name} must be registered")
 
-            # Validate type_name against whitelist to prevent arbitrary class loading (RCE)
-            if type_name not in _type_name_whitelist:
-                raise ValueError(
-                    f"Type '{type_name}' is not allowed. "
-                    f"Use fobs.register_data_classes(), fobs.register_enum_types(), "
-                    f"or fobs.add_type_name_whitelist() to allow this type."
-                )
+                    # Validate type_name against whitelist to prevent arbitrary class loading (RCE)
+                    if type_name not in _type_name_whitelist:
+                        raise ValueError(
+                            f"Type '{type_name}' is not allowed. "
+                            f"Use fobs.register_data_classes(), fobs.register_enum_types(), "
+                            f"or fobs.add_type_name_whitelist() to allow this type."
+                        )
 
-            cls = load_class(type_name)
-            if not decomposer_name:
-                # Maintaining backward compatibility with auto enum registration
-                if _enum_auto_registration:
-                    if issubclass(cls, Enum):
-                        register(EnumTypeDecomposer(cls))
+                    cls = load_class(type_name)
+                    if not decomposer_name:
+                        # Maintaining backward compatibility with auto enum registration
+                        if _enum_auto_registration:
+                            if issubclass(cls, Enum):
+                                register(EnumTypeDecomposer(cls))
+                                registered = True
+                    else:
+                        decomposer_class = load_class(decomposer_name)
+                        if decomposer_name == self.enum_decomposer_name or decomposer_name == self.data_decomposer_name:
+                            # Generic decomposer's __init__ takes the target class as argument
+                            decomposer = decomposer_class(cls)
+                        else:
+                            decomposer = decomposer_class()
+
+                        register(decomposer)
                         registered = True
-            else:
-                decomposer_class = load_class(decomposer_name)
-                if decomposer_name == self.enum_decomposer_name or decomposer_name == self.data_decomposer_name:
-                    # Generic decomposer's __init__ takes the target class as argument
-                    decomposer = decomposer_class(cls)
-                else:
-                    decomposer = decomposer_class()
 
-                register(decomposer)
-                registered = True
-
-            if not registered:
-                raise TypeError(f"Type {type_name} has no decomposer registered")
+                    if not registered:
+                        raise TypeError(f"Type {type_name} has no decomposer registered")
+                    decomposer = _decomposers[type_name]
 
         data = obj[FOBS_DATA]
-        if self.manager:
-            internalizer = Internalizer(self.manager)
-            data = internalizer.internalize(data)
+        if self.internalizer and (self.manager.datums or self.saw_datum_ref):
+            data = self.internalizer.internalize(data)
 
-        decomposer = _decomposers[type_name]
         result = decomposer.recompose(data, self.manager)
-        if isinstance(result, Datum):
+        if isinstance(result, DatumRef):
+            self.saw_datum_ref = True
+        elif isinstance(result, Datum):
             datum_type = getattr(result, "datum_type", None)
             if datum_type is DatumType.FILE:
                 # Only a file section can supply a receiver-local path. A custom
@@ -244,7 +260,8 @@ def add_type_name_whitelist(*type_names: str) -> None:
     Args:
         type_names: Fully qualified class names (e.g. "mypackage.MyClass")
     """
-    _type_name_whitelist.update(type_names)
+    with _registry_lock:
+        _type_name_whitelist.update(type_names)
 
 
 def register_data_classes(*data_classes: Type[T]) -> None:
@@ -258,10 +275,11 @@ def register_data_classes(*data_classes: Type[T]) -> None:
         data_classes: The classes to be registered
     """
 
-    for data_class in data_classes:
-        decomposer = DataClassDecomposer(data_class)
-        register(decomposer)
-        _type_name_whitelist.add(get_class_name(data_class))
+    with _registry_lock:
+        for data_class in data_classes:
+            decomposer = DataClassDecomposer(data_class)
+            register(decomposer)
+            _type_name_whitelist.add(get_class_name(data_class))
 
 
 def register_enum_types(*enum_types: Type[Enum]) -> None:
@@ -275,12 +293,13 @@ def register_enum_types(*enum_types: Type[Enum]) -> None:
         enum_types: The enum classes to be registered
     """
 
-    for enum_type in enum_types:
-        if not issubclass(enum_type, Enum):
-            raise TypeError(f"Can't register class {enum_type}, which is not a subclass of Enum")
-        decomposer = EnumTypeDecomposer(enum_type)
-        register(decomposer)
-        _type_name_whitelist.add(get_class_name(enum_type))
+    with _registry_lock:
+        for enum_type in enum_types:
+            if not issubclass(enum_type, Enum):
+                raise TypeError(f"Can't register class {enum_type}, which is not a subclass of Enum")
+            decomposer = EnumTypeDecomposer(enum_type)
+            register(decomposer)
+            _type_name_whitelist.add(get_class_name(enum_type))
 
 
 def auto_register_enum_types(enabled=True) -> None:
@@ -364,8 +383,11 @@ def _register_decomposers():
     if _decomposers_registered:
         return
 
-    register_folder(join(dirname(__file__), "decomposers"), ".decomposers")
-    _decomposers_registered = True
+    with _registry_lock:
+        if _decomposers_registered:
+            return
+        register_folder(join(dirname(__file__), "decomposers"), ".decomposers")
+        _decomposers_registered = True
 
 
 def num_decomposers() -> int:
@@ -388,7 +410,10 @@ def serialize(obj: Any, manager: DatumManager = None, **kwargs) -> bytes:
         Serialized data
     """
     _register_decomposers()
-    packer = Packer(manager)
+    externalize = manager is not None
+    if manager is None:
+        manager = DatumManager()
+    packer = Packer(manager, externalize=externalize)
     try:
         result = msgpack.packb(obj, default=packer.pack, strict_types=True, **kwargs)
     except ValueError as ex:
@@ -437,8 +462,11 @@ def deserialize(data: bytes, manager: DatumManager = None, **kwargs) -> Any:
         Deserialized object
     """
     _register_decomposers()
+    if manager is None:
+        manager = DatumManager()
     packer = Packer(manager)
     result = msgpack.unpackb(data, strict_map_key=False, object_hook=packer.unpack, **kwargs)
+    manager._saw_datum_ref = packer.saw_datum_ref
     manager.post_process()
     return result
 
@@ -465,8 +493,9 @@ def get_dot_handler(dot: int):
 def reset():
     """Reset FOBS to initial state. Used for unit test"""
     global _decomposers, _decomposers_registered, _dot_handlers
-    _decomposers.clear()
-    _dot_handlers.clear()
-    _type_name_whitelist.clear()
-    _type_name_whitelist.update(BUILTIN_TYPES)
-    _decomposers_registered = False
+    with _registry_lock:
+        _decomposers.clear()
+        _dot_handlers.clear()
+        _type_name_whitelist.clear()
+        _type_name_whitelist.update(BUILTIN_TYPES)
+        _decomposers_registered = False

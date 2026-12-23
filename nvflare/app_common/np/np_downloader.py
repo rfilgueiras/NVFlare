@@ -15,6 +15,8 @@ from io import BytesIO
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
+from safetensors.numpy import load as st_load
+from safetensors.numpy import save as st_save
 
 from nvflare.fuel.f3.cellnet.cell import Cell
 from nvflare.fuel.f3.comm_config import CommConfigurator
@@ -23,6 +25,65 @@ from nvflare.fuel.f3.streaming.download_service import download_object
 from nvflare.fuel.f3.streaming.obj_downloader import ObjectDownloader
 
 _TWO_MB = 2 * 1024 * 1024
+_NPY_MAGIC = b"\x93NUMPY"
+_NPZ_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
+_SINGLE_ARRAY_KEY = "a"
+_SAFETENSORS_DTYPES = frozenset(
+    np.dtype(t)
+    for t in (
+        np.bool_,
+        np.int8,
+        np.uint8,
+        np.int16,
+        np.uint16,
+        np.int32,
+        np.uint32,
+        np.int64,
+        np.uint64,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.complex64,
+    )
+)
+
+
+def _supports_safetensors(arr: np.ndarray) -> bool:
+    return arr.ndim > 0 and arr.dtype in _SAFETENSORS_DTYPES
+
+
+def save_arrays(arrays: dict[str, np.ndarray]) -> bytes:
+    if arrays and all(_supports_safetensors(v) for v in arrays.values()):
+        return st_save({k: np.ascontiguousarray(v) for k, v in arrays.items()})
+    stream = BytesIO()
+    np.savez(allow_pickle=False, file=stream, **arrays)
+    return stream.getvalue()
+
+
+def load_arrays(data: bytes) -> dict[str, np.ndarray]:
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    if data.startswith(_NPZ_MAGICS):
+        stream = BytesIO(data)
+        with np.load(stream, allow_pickle=False) as npz_obj:
+            return {k: npz_obj[k] for k in npz_obj.files}
+    return st_load(data)
+
+
+def save_array(arr: np.ndarray) -> bytes:
+    if _supports_safetensors(arr):
+        return st_save({_SINGLE_ARRAY_KEY: np.ascontiguousarray(arr)})
+    stream = BytesIO()
+    np.save(stream, arr, allow_pickle=False)
+    return stream.getvalue()
+
+
+def load_array(data: bytes) -> np.ndarray:
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    if data.startswith(_NPY_MAGIC):
+        return np.load(BytesIO(data), allow_pickle=False)
+    return st_load(data)[_SINGLE_ARRAY_KEY]
 
 
 class ArrayDownloadable(CacheableObject):
@@ -39,10 +100,7 @@ class ArrayDownloadable(CacheableObject):
 
     def produce_item(self, index: int) -> bytes:
         key = self.keys[index]
-        arrays_to_send = {key: self.base_obj[key]}
-        stream = BytesIO()
-        np.savez(allow_pickle=False, file=stream, **arrays_to_send)
-        return stream.getvalue()
+        return save_arrays({key: self.base_obj[key]})
 
 
 class ArrayConsumer(ItemConsumer):
@@ -56,12 +114,7 @@ class ArrayConsumer(ItemConsumer):
 
     @staticmethod
     def _to_dict(item: bytes) -> dict:
-        result = {}
-        stream = BytesIO(item)
-        with np.load(stream, allow_pickle=False) as npz_obj:
-            for k in npz_obj.files:
-                result[k] = npz_obj[k]
-        return result
+        return load_arrays(item)
 
     def consume_items(self, items: List[Any], result: Any) -> Any:
         assert isinstance(items, list)
