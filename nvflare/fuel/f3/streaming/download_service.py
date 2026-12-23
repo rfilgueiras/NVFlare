@@ -50,8 +50,39 @@ from nvflare.security.logging import secure_format_exception
 
 OBJ_DOWNLOADER_CHANNEL = "download_service__"
 OBJ_DOWNLOADER_TOPIC = "download_service__download"
+BLOB_GRANT_TOPIC = "download_service__blob_grant"
 SOURCE_FAILURE_TOPIC = "download_service__source_failure"
 _CHUNK_EXTERNALIZE_THRESHOLD = 64 * 1024
+
+
+def get_http_driver_for_cell(cell: Cell, listener: bool = False):
+    """Return an AioHttpDriver attached to a Cell's listener or backbone connector, if any."""
+    if cell is None:
+        return None
+    try:
+        from nvflare.fuel.f3.drivers.aio_http_driver import AioHttpDriver
+
+        core = getattr(cell, "core_cell", cell)
+        connectors = core.communicator.conn_manager.connectors
+        candidates = []
+        if listener:
+            candidates.extend(core.ext_listeners.values())
+            if core.int_listener is not None:
+                candidates.append(core.int_listener)
+        else:
+            if getattr(core, "bb_ext_connector", None) is not None:
+                candidates.append(core.bb_ext_connector)
+            if getattr(core, "bb_int_connector", None) is not None:
+                candidates.append(core.bb_int_connector)
+        for conn_data in candidates:
+            info = connectors.get(conn_data.handle)
+            if info is not None and isinstance(info.driver, AioHttpDriver):
+                if not listener or info.driver.app is not None:
+                    return info.driver
+    except Exception:
+        return None
+    return None
+
 
 _DOWNLOAD_GRANT_SEPARATOR = "~nvf1~"
 _DOWNLOAD_GRANT_PATTERN = re.compile(r"[A-Za-z0-9_-]{32}")
@@ -741,6 +772,7 @@ class _Transaction:
         min_receivers: Optional[int] = None,
         receiver_acquire_timeout: Optional[float] = None,
         receiver_idle_timeout: Optional[float] = None,
+        cell: Optional[Cell] = None,
     ):
         """Constructor of the transaction object.
 
@@ -758,6 +790,7 @@ class _Transaction:
         else:
             self.tid = "T" + str(uuid.uuid4())
         self.timeout = timeout
+        self.cell_ref = weakref.ref(cell) if cell is not None else None
         self.logger = get_obj_logger(self)
 
         # Expected receiver identities authorize requests, enable the acquire
@@ -1236,6 +1269,11 @@ class DownloadService:
                 )
                 cell.register_request_cb(
                     channel=OBJ_DOWNLOADER_CHANNEL,
+                    topic=BLOB_GRANT_TOPIC,
+                    cb=cls._handle_blob_grant,
+                )
+                cell.register_request_cb(
+                    channel=OBJ_DOWNLOADER_CHANNEL,
                     topic=SOURCE_FAILURE_TOPIC,
                     cb=cls._handle_source_failure,
                 )
@@ -1413,6 +1451,7 @@ class DownloadService:
             min_receivers=min_receivers,
             receiver_acquire_timeout=receiver_acquire_timeout,
             receiver_idle_timeout=receiver_idle_timeout,
+            cell=cell,
         )
         # tx_ids are ATTEMPT-SCOPED and single-use while known: a retry is a NEW
         # transaction with a new id (the stable cross-attempt identity is the
@@ -1917,6 +1956,120 @@ class DownloadService:
         if accepted:
             cls._finish_transaction_if_complete(ref.tx)
         return make_reply(ReturnCode.OK)
+
+    @classmethod
+    def _handle_blob_grant(cls, request: Message) -> Message:
+        from nvflare.fuel.f3.drivers.aio_http_driver import BLOB_PATH, MAX_BLOB_PARTS
+
+        requester = request.get_header(MessageHeaderKey.ORIGIN)
+        payload = request.payload
+        if not isinstance(payload, dict):
+            return make_reply(ReturnCode.INVALID_REQUEST)
+        rid = payload.get(_PropKey.REF_ID)
+        if not isinstance(rid, str) or not rid or not isinstance(requester, str) or not requester:
+            return make_reply(ReturnCode.INVALID_REQUEST)
+        num_parts = payload.get("parts", 1)
+        if not isinstance(num_parts, int) or isinstance(num_parts, bool) or not (1 <= num_parts <= MAX_BLOB_PARTS):
+            return make_reply(ReturnCode.INVALID_REQUEST)
+
+        with cls._tx_lock:
+            ref = cls._ref_table.get(rid)
+            if ref is not None and not ref.tx.permits_receiver(requester):
+                return make_reply(ReturnCode.INVALID_REQUEST)
+            if ref is not None and not ref.tx.begin_op():
+                ref = None
+        if ref is None:
+            return make_reply(ReturnCode.INVALID_REQUEST)
+
+        try:
+            assert isinstance(ref, _Ref)
+            if ref.snapshot_receiver_statuses().get(requester) == DownloadStatus.SUCCESS:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            tx = ref.tx
+            cell = tx.cell_ref() if tx.cell_ref is not None else None
+            driver = get_http_driver_for_cell(cell, listener=True)
+            builder = getattr(ref.obj, "build_http_blob", None)
+            if driver is None or builder is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            blob = builder()
+            if blob is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            segments, total_bytes, keep_alive = blob
+
+            ref.mark_active()
+            ref.mark_receiver_active(requester)
+            ref.emit_progress(receiver_id=requester, state=TransferProgressState.ACTIVE)
+
+            expect_confirm = bool(payload.get(_PropKey.CONFIRM_CAPABLE)) and _receiver_confirm_enabled()
+            confirm_lock = threading.Lock()
+            confirm_state = {"nonce": None, "failed": False}
+
+            def _on_done(ok: bool) -> None:
+                if ok:
+                    tx.add_total_bytes(total_bytes)
+                if expect_confirm:
+                    if ok:
+                        return
+                    with confirm_lock:
+                        nonce = confirm_state["nonce"]
+                        if nonce is None:
+                            confirm_state["failed"] = True
+                            return
+                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, nonce):
+                        cls._finish_transaction_if_complete(tx)
+                    return
+                ref.obj_served(
+                    requester,
+                    status=DownloadStatus.SUCCESS if ok else DownloadStatus.FAILED,
+                    expect_confirm=False,
+                )
+                ref.emit_progress(
+                    receiver_id=requester,
+                    state=TransferProgressState.COMPLETED if ok else TransferProgressState.FAILED,
+                    bytes_delta=total_bytes if ok else 0,
+                    force=True,
+                )
+                cls._finish_transaction_if_complete(tx)
+
+            ttl = min(max(30.0, float(tx.timeout)), 600.0)
+            try:
+                blob_id, grant = driver.register_blob(
+                    segments=segments,
+                    total_bytes=total_bytes,
+                    ttl=ttl,
+                    num_parts=num_parts,
+                    on_done=_on_done,
+                    keep_alive=keep_alive,
+                )
+            except Exception as ex:
+                cls._logger.warning(f"failed to register HTTP blob grant: {secure_format_exception(ex)}")
+                return make_reply(ReturnCode.OK, body={"supported": False})
+
+            body = {
+                "supported": True,
+                "blob_id": blob_id,
+                "grant": grant,
+                "total_bytes": total_bytes,
+                "parts": num_parts,
+                "path": f"/{BLOB_PATH}",
+            }
+            if expect_confirm:
+                confirm_nonce = ref.obj_served(requester, status=DownloadStatus.FAILED, expect_confirm=True)
+                failed_early = False
+                with confirm_lock:
+                    confirm_state["nonce"] = confirm_nonce
+                    failed_early = confirm_state["failed"]
+                if failed_early and confirm_nonce:
+                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, confirm_nonce):
+                        cls._finish_transaction_if_complete(tx)
+                    return make_reply(ReturnCode.OK, body={"supported": False})
+                if confirm_nonce:
+                    body[_PropKey.CONFIRM_EXPECTED] = True
+                    body[_PropKey.CONFIRM_NONCE] = confirm_nonce
+
+            return make_reply(ReturnCode.OK, body=body)
+        finally:
+            ref.tx.end_op()
 
     @classmethod
     def _handle_cancel(cls, rid: str, requester: str) -> Message:

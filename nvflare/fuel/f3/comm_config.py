@@ -69,6 +69,8 @@ class VarName:
     SFM_RECEIVE_IDLE_TIMEOUT = "sfm_receive_idle_timeout"
     TCP_NO_DELAY = "tcp_no_delay"
     TLS_VERIFY_HOSTNAME = "tls_verify_hostname"
+    TENSOR_HTTP_BLOB_STREAM = "tensor_http_blob_stream"
+    TENSOR_HTTP_BLOB_PARTS = "tensor_http_blob_parts"
 
 
 def read_tls_verify_hostname(
@@ -216,6 +218,12 @@ class CommConfigurator:
 
     def get_tls_verify_hostname(self, default=False):
         return read_tls_verify_hostname(self.config, default)
+
+    def get_tensor_http_blob_stream(self, default=True):
+        return ConfigService.get_bool_var(VarName.TENSOR_HTTP_BLOB_STREAM, self.config, default=default)
+
+    def get_tensor_http_blob_parts(self, default=1):
+        return ConfigService.get_int_var(VarName.TENSOR_HTTP_BLOB_PARTS, self.config, default=default)
 
     def get_int_var(self, name: str, default=None):
         return ConfigService.get_int_var(name, self.config, default=default)

@@ -11,9 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import hashlib
+import hmac
 import logging
+import secrets
+import threading
+import time
 from concurrent.futures import CancelledError
-from typing import Any, Dict, List
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 from aiohttp import web
@@ -33,9 +40,80 @@ from nvflare.security.logging import secure_format_exception
 log = logging.getLogger(__name__)
 
 WS_PATH = "f3"
+BLOB_PATH = "f3/blob"
+BLOB_GRANT_HEADER = "X-NVF-Blob-Grant"
+DEFAULT_MAX_BLOB_BYTES = 16 * 1024 * 1024 * 1024
+MAX_ACTIVE_BLOBS = 256
+MAX_BLOB_PARTS = 16
+DEFAULT_BLOB_CHUNK_BYTES = 4 * 1024 * 1024
 # WebSocket/HTTP is not subject to the gRPC 2 GiB frame-size limit, so this stays at 2 GiB
 # rather than reusing net_utils.MAX_FRAME_SIZE (which is 2 GiB - 2 MiB for gRPC).
 MAX_FRAME_SIZE = 2 * 1024 * 1024 * 1024
+
+
+def blob_part_range(total_bytes: int, num_parts: int, part_idx: int) -> Tuple[int, int]:
+    base, rem = divmod(total_bytes, num_parts)
+    start = part_idx * base + min(part_idx, rem)
+    end = start + base + (1 if part_idx < rem else 0)
+    return start, end
+
+
+@dataclass
+class _BlobEntry:
+    token_digest: bytes
+    segments: List[memoryview]
+    seg_ends: List[int]
+    total_bytes: int
+    num_parts: int
+    expires_at: float
+    keep_alive: Any = None
+    on_done: Optional[Callable[[bool], None]] = None
+    claimed_parts: set = field(default_factory=set)
+    completed_parts: int = 0
+    failed: bool = False
+    done_called: bool = False
+
+
+async def download_blob_to_buffer(
+    base_url: str,
+    blob_id: str,
+    grant: str,
+    total_bytes: int,
+    num_parts: int = 1,
+    ssl_context=None,
+    timeout: float = 600.0,
+    chunk_bytes: int = DEFAULT_BLOB_CHUNK_BYTES,
+) -> bytearray:
+    buf = bytearray(total_bytes)
+    mv = memoryview(buf)
+    headers = {BLOB_GRANT_HEADER: grant}
+    connector = aiohttp.TCPConnector(limit=max(4, num_parts), ssl=ssl_context)
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+
+    async def _fetch_part(session: aiohttp.ClientSession, part_idx: int) -> None:
+        start, end = blob_part_range(total_bytes, num_parts, part_idx)
+        url = f"{base_url.rstrip('/')}/{BLOB_PATH}/{blob_id}"
+        if num_parts > 1:
+            url = f"{url}/{part_idx}"
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"blob GET failed with HTTP {resp.status}")
+            pos = start
+            async for chunk in resp.content.iter_chunked(chunk_bytes):
+                n = len(chunk)
+                if pos + n > end:
+                    raise RuntimeError("blob response exceeded expected byte range")
+                mv[pos : pos + n] = chunk
+                pos += n
+            if pos != end:
+                raise RuntimeError(f"blob response truncated: got {pos - start} of {end - start} bytes")
+
+    async with aiohttp.ClientSession(connector=connector, timeout=client_timeout, trust_env=True) as session:
+        if num_parts == 1:
+            await _fetch_part(session, 0)
+        else:
+            await asyncio.gather(*(_fetch_part(session, i) for i in range(num_parts)))
+    return buf
 
 
 class WsConnection(Connection):
@@ -103,6 +181,96 @@ class AioHttpDriver(AioBaseDriver):
         self.app = None
         self.site = None
         self.runner = None
+        self._blobs: Dict[str, _BlobEntry] = {}
+        self._blobs_lock = threading.Lock()
+        self.max_blob_bytes = DEFAULT_MAX_BLOB_BYTES
+        self.blob_chunk_bytes = DEFAULT_BLOB_CHUNK_BYTES
+
+    def register_blob(
+        self,
+        segments: List[memoryview],
+        total_bytes: int,
+        ttl: float,
+        num_parts: int = 1,
+        max_bytes: Optional[int] = None,
+        on_done: Optional[Callable[[bool], None]] = None,
+        keep_alive: Any = None,
+    ) -> Tuple[str, str]:
+        limit = self.max_blob_bytes if max_bytes is None else max_bytes
+        if total_bytes < 0 or total_bytes > limit:
+            raise ValueError(f"blob size {total_bytes} exceeds limit {limit}")
+        if not (1 <= num_parts <= MAX_BLOB_PARTS):
+            raise ValueError(f"num_parts must be in [1, {MAX_BLOB_PARTS}], got {num_parts}")
+        if ttl <= 0:
+            raise ValueError(f"ttl must be positive, got {ttl}")
+        seg_ends = []
+        running = 0
+        for seg in segments:
+            running += len(seg)
+            seg_ends.append(running)
+        if running != total_bytes:
+            raise ValueError(f"segment total {running} does not match declared {total_bytes}")
+
+        now = time.monotonic()
+        blob_id = secrets.token_urlsafe(16)
+        grant = secrets.token_urlsafe(32)
+        token_digest = hashlib.sha256(grant.encode("ascii")).digest()
+        entry = _BlobEntry(
+            token_digest=token_digest,
+            segments=segments,
+            seg_ends=seg_ends,
+            total_bytes=total_bytes,
+            num_parts=num_parts,
+            expires_at=now + ttl,
+            keep_alive=keep_alive,
+            on_done=on_done,
+        )
+        expired_callbacks = []
+        with self._blobs_lock:
+            expired_callbacks = self._purge_expired_blobs_locked(now)
+            if len(self._blobs) >= MAX_ACTIVE_BLOBS:
+                raise RuntimeError("too many active blob grants")
+            self._blobs[blob_id] = entry
+        for cb in expired_callbacks:
+            cb(False)
+        return blob_id, grant
+
+    def release_blob(self, blob_id: str) -> None:
+        cb = None
+        with self._blobs_lock:
+            entry = self._blobs.pop(blob_id, None)
+            if entry is not None and not entry.done_called:
+                entry.done_called = True
+                cb = entry.on_done
+        if cb:
+            cb(False)
+
+    def _purge_expired_blobs_locked(self, now: float) -> List[Callable[[bool], None]]:
+        expired = [bid for bid, entry in self._blobs.items() if entry.expires_at <= now]
+        callbacks = []
+        for bid in expired:
+            entry = self._blobs.pop(bid)
+            if not entry.done_called:
+                entry.done_called = True
+                if entry.on_done:
+                    callbacks.append(entry.on_done)
+        return callbacks
+
+    def _finish_blob_part(self, blob_id: str, entry: _BlobEntry, ok: bool) -> None:
+        cb = None
+        with self._blobs_lock:
+            if not ok:
+                entry.failed = True
+                self._blobs.pop(blob_id, None)
+            else:
+                entry.completed_parts += 1
+            if not entry.done_called and (entry.failed or entry.completed_parts == entry.num_parts):
+                entry.done_called = True
+                entry.segments = []
+                entry.keep_alive = None
+                cb = entry.on_done
+        if cb:
+            cb(ok and not entry.failed)
 
     @staticmethod
     def supported_transports() -> List[str]:
@@ -122,6 +290,8 @@ class AioHttpDriver(AioBaseDriver):
 
         app = web.Application(client_max_size=MAX_FRAME_SIZE)
         app.router.add_get(f"/{WS_PATH}", self._websocket_handler)
+        app.router.add_get(f"/{BLOB_PATH}/{{blob_id}}", self._blob_handler)
+        app.router.add_get(f"/{BLOB_PATH}/{{blob_id}}/{{part_idx}}", self._blob_handler)
 
         async def setup():
             runner = web.AppRunner(app, access_log=None)
@@ -196,6 +366,78 @@ class AioHttpDriver(AioBaseDriver):
         await self._connection_handler(ws)
         return ws
 
+    async def _blob_handler(self, request: Request) -> StreamResponse:
+        blob_id = request.match_info.get("blob_id", "")
+        raw_part = request.match_info.get("part_idx")
+        try:
+            part_idx = int(raw_part) if raw_part is not None else 0
+        except ValueError:
+            return web.Response(status=400)
+
+        raw_grant = request.headers.get(BLOB_GRANT_HEADER)
+        grant_digest = None
+        if raw_grant:
+            try:
+                grant_digest = hashlib.sha256(raw_grant.encode("ascii")).digest()
+            except UnicodeEncodeError:
+                return web.Response(status=403)
+
+        now = time.monotonic()
+        expired_callbacks = []
+        status = 200
+        entry = None
+        with self._blobs_lock:
+            expired_callbacks = self._purge_expired_blobs_locked(now)
+            candidate = self._blobs.get(blob_id)
+            if candidate is None:
+                status = 404
+            elif grant_digest is None or not hmac.compare_digest(grant_digest, candidate.token_digest):
+                status = 403
+            elif candidate.total_bytes > self.max_blob_bytes:
+                status = 413
+            elif not (0 <= part_idx < candidate.num_parts) or part_idx in candidate.claimed_parts:
+                status = 403
+            else:
+                candidate.claimed_parts.add(part_idx)
+                entry = candidate
+                if len(entry.claimed_parts) == entry.num_parts:
+                    self._blobs.pop(blob_id, None)
+        for cb in expired_callbacks:
+            cb(False)
+        if status != 200 or entry is None:
+            return web.Response(status=status)
+
+        start, end = blob_part_range(entry.total_bytes, entry.num_parts, part_idx)
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "application/octet-stream"})
+        resp.content_length = end - start
+        chunk_bytes = self.blob_chunk_bytes
+        ok = False
+        try:
+            await resp.prepare(request)
+            seg_start = 0
+            for seg, seg_end in zip(entry.segments, entry.seg_ends):
+                if seg_end <= start:
+                    seg_start = seg_end
+                    continue
+                if seg_start >= end:
+                    break
+                lo = max(0, start - seg_start)
+                hi = min(len(seg), end - seg_start)
+                pos = lo
+                while pos < hi:
+                    nxt = min(hi, pos + chunk_bytes)
+                    await resp.write(seg[pos:nxt])
+                    pos = nxt
+                seg_start = seg_end
+            await resp.write_eof()
+            ok = True
+        except Exception as ex:
+            log.debug(f"Blob stream failed for part {part_idx}: {secure_format_exception(ex)}")
+            raise
+        finally:
+            self._finish_blob_part(blob_id, entry, ok)
+        return resp
+
     @staticmethod
     async def _read_loop(conn: WsConnection):
 
@@ -221,6 +463,17 @@ class AioHttpDriver(AioBaseDriver):
         async with self._shutdown_lock:
             await self._cancel_connect_tasks()
             self.close_all()
+
+            pending_callbacks = []
+            with self._blobs_lock:
+                for entry in self._blobs.values():
+                    if not entry.done_called:
+                        entry.done_called = True
+                        if entry.on_done:
+                            pending_callbacks.append(entry.on_done)
+                self._blobs.clear()
+            for cb in pending_callbacks:
+                cb(False)
 
             # Detach before awaiting so repeated shutdowns cannot clean up the same site.
             site, self.site = self.site, None
