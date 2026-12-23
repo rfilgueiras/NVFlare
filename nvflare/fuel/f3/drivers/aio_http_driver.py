@@ -36,7 +36,7 @@ from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressur
 from nvflare.fuel.f3.drivers.driver import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverCap, DriverParams
 from nvflare.fuel.f3.drivers.net_utils import get_tcp_urls
-from nvflare.fuel.f3.streaming.stream_utils import stream_thread_pool
+from nvflare.fuel.f3.streaming.stream_utils import callback_thread_pool
 from nvflare.security.logging import secure_format_exception
 
 log = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ def _dispatch_blob_callback(cb: Optional[Callable[[bool], None]], ok: bool) -> N
     if cb is None:
         return
     try:
-        future = stream_thread_pool.submit(_run_blob_callback, cb, ok)
+        future = callback_thread_pool.submit(_run_blob_callback, cb, ok)
     except RuntimeError:
         future = None
     if future is None:
@@ -289,6 +289,7 @@ class AioHttpDriver(AioBaseDriver):
         with self._blobs_lock:
             entry = self._blobs.pop(blob_id, None)
             if entry is not None:
+                entry.failed = True
                 entry.segments = []
                 entry.keep_alive = None
                 if not entry.done_called:
@@ -308,6 +309,7 @@ class AioHttpDriver(AioBaseDriver):
         callbacks = []
         for bid in expired:
             entry = self._blobs.pop(bid)
+            entry.failed = True
             entry.segments = []
             entry.keep_alive = None
             if not entry.done_called:
@@ -317,12 +319,14 @@ class AioHttpDriver(AioBaseDriver):
         return callbacks
 
     async def _blob_purge_loop(self) -> None:
-        try:
-            while not self.is_stopping():
+        while not self.is_stopping():
+            try:
                 await asyncio.sleep(BLOB_PURGE_INTERVAL)
                 self.purge_expired_blobs()
-        except asyncio.CancelledError:
-            pass
+            except asyncio.CancelledError:
+                return
+            except Exception as ex:
+                log.error(f"Blob expiry purge loop error: {secure_format_exception(ex)}")
 
     def _finish_blob_part(self, blob_id: str, entry: _BlobEntry, ok: bool) -> None:
         cb = None
@@ -456,6 +460,8 @@ class AioHttpDriver(AioBaseDriver):
         expired_callbacks = []
         status = 200
         entry = None
+        segments = None
+        seg_ends = None
         with self._blobs_lock:
             expired_callbacks = self._purge_expired_blobs_locked(now)
             candidate = self._blobs.get(blob_id)
@@ -467,14 +473,18 @@ class AioHttpDriver(AioBaseDriver):
                 status = 413
             elif not (0 <= part_idx < candidate.num_parts) or part_idx in candidate.claimed_parts:
                 status = 403
+            elif candidate.failed:
+                status = 404
             else:
                 candidate.claimed_parts.add(part_idx)
                 entry = candidate
+                segments = entry.segments
+                seg_ends = entry.seg_ends
                 if len(entry.claimed_parts) == entry.num_parts:
                     self._blobs.pop(blob_id, None)
         for cb in expired_callbacks:
             _dispatch_blob_callback(cb, False)
-        if status != 200 or entry is None:
+        if status != 200 or entry is None or segments is None or seg_ends is None:
             return web.Response(status=status)
 
         start, end = blob_part_range(entry.total_bytes, entry.num_parts, part_idx)
@@ -484,8 +494,11 @@ class AioHttpDriver(AioBaseDriver):
         ok = False
         try:
             await resp.prepare(request)
+            with self._blobs_lock:
+                if entry.failed:
+                    raise RuntimeError("blob transfer aborted before streaming")
             seg_start = 0
-            for seg, seg_end in zip(entry.segments, entry.seg_ends):
+            for seg, seg_end in zip(segments, seg_ends):
                 if seg_end <= start:
                     seg_start = seg_end
                     continue
@@ -545,6 +558,7 @@ class AioHttpDriver(AioBaseDriver):
             pending_callbacks = []
             with self._blobs_lock:
                 for entry in self._blobs.values():
+                    entry.failed = True
                     entry.segments = []
                     entry.keep_alive = None
                     if not entry.done_called:

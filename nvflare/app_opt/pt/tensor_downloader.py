@@ -136,9 +136,10 @@ def _load_safetensors_zero_copy(buf: bytearray) -> dict[str, torch.Tensor]:
             continue
         if not isinstance(key, str) or not isinstance(meta, dict):
             raise ValueError(f"invalid metadata entry for tensor {key!r}")
-        dtype = _ST_TO_TORCH_DTYPE.get(meta.get("dtype"))
+        raw_dtype = meta.get("dtype")
+        dtype = _ST_TO_TORCH_DTYPE.get(raw_dtype) if isinstance(raw_dtype, str) else None
         if dtype is None:
-            raise ValueError(f"unsupported safetensors dtype {meta.get('dtype')!r}")
+            raise ValueError(f"unsupported safetensors dtype {raw_dtype!r}")
         raw_shape = meta.get("shape")
         if not isinstance(raw_shape, list) or any(type(d) is not int or d < 0 for d in raw_shape):
             raise ValueError(f"invalid shape for tensor {key!r}")
@@ -225,15 +226,10 @@ class TensorDownloadable(CacheableObject):
             if self._http_blob_built:
                 return self._http_blob
             base_obj = self.base_obj
-        if not isinstance(base_obj, dict):
-            return None
-        built = _build_safetensors_segments(base_obj)
-        with self._prefetch_lock:
-            if self._released:
+            if not isinstance(base_obj, dict):
                 return None
-            if not self._http_blob_built:
-                self._http_blob = built
-                self._http_blob_built = True
+            self._http_blob = _build_safetensors_segments(base_obj)
+            self._http_blob_built = True
             return self._http_blob
 
     def produce_item(self, index: int) -> bytes:
@@ -451,22 +447,32 @@ def _try_download_tensors_http(
         except Exception as ex:
             _log.warning("failed to send HTTP blob download confirmation: %s", ex)
 
+    progress_lock = threading.Lock()
     progress_seq = 0
     last_progress_time = 0.0
+    progress_done = False
 
     def _emit_progress(state: str, bytes_done: int = 0, force: bool = False) -> None:
-        nonlocal progress_seq, last_progress_time
+        nonlocal progress_seq, last_progress_time, progress_done
         if progress_cb is None:
             return
-        now = time.time()
-        if not force and now - last_progress_time < 30.0:
-            return
-        progress_seq += 1
-        last_progress_time = now
+        with progress_lock:
+            if progress_done:
+                return
+            if not force and abort_signal is not None and abort_signal.triggered:
+                return
+            now = time.time()
+            if not force and now - last_progress_time < 30.0:
+                return
+            progress_seq += 1
+            seq = progress_seq
+            last_progress_time = now
+            if state in ("completed", "aborted"):
+                progress_done = True
         try:
             progress_cb(
                 ref_id=download_ref_label(ref_id),
-                sequence=progress_seq,
+                sequence=seq,
                 bytes_done=bytes_done,
                 items_done=None,
                 timestamp=now,
@@ -544,6 +550,8 @@ def _try_download_tensors_http(
         _emit_progress("completed", bytes_done=total_bytes, force=True)
         return None, tensors
     except DownloadCancelled:
+        _send_confirm(DownloadStatus.FAILED)
+        _emit_progress("aborted", force=True)
         raise
     except Exception as ex:
         _send_confirm(DownloadStatus.FAILED)

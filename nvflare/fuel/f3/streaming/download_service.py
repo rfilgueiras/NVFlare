@@ -350,6 +350,7 @@ class _Ref:
         self._pending_confirms = {}
         self._pending_confirm_bytes = {}
         self._http_blobs = {}
+        self._http_gen = {}
         self._http_bytes_counted = set()
         # unconditional per-receiver liveness: receiver -> last activity timestamp,
         # updated on every request regardless of whether a progress_cb is configured -- so a
@@ -361,42 +362,61 @@ class _Ref:
         self._terminal_progress_state = None
         self._progress_lock = threading.Lock()
 
-    def register_http_blob(self, receiver: str, driver: Any, blob_id: str, total_bytes: int):
+    def begin_http_blob_slot(self, receiver: str, total_bytes: int, expect_confirm: bool) -> int:
         old = None
         with self._progress_lock:
+            gen = self._http_gen.get(receiver, 0) + 1
+            self._http_gen[receiver] = gen
             old = self._http_blobs.get(receiver)
-            self._http_blobs[receiver] = (driver, blob_id)
-            self._pending_confirm_bytes[receiver] = total_bytes
-        if old is not None:
-            old_driver, old_blob_id = old
-            old_driver.release_blob(old_blob_id)
+            self._http_blobs[receiver] = (gen, None, None)
+            if expect_confirm:
+                self._pending_confirm_bytes[receiver] = total_bytes
+            else:
+                self._pending_confirm_bytes.pop(receiver, None)
+        if old is not None and old[1] is not None and old[2] is not None:
+            _invoke_cb_safely(self.tx.logger, f"release HTTP blob {old[2]}", old[1].release_blob, old[2])
+        return gen
 
-    def is_active_http_blob(self, receiver: str, blob_id: str) -> bool:
+    def attach_http_blob(self, receiver: str, gen: int, driver: Any, blob_id: str) -> bool:
         with self._progress_lock:
             cur = self._http_blobs.get(receiver)
-            return cur is not None and cur[1] == blob_id
+            if cur is None or cur[0] != gen:
+                return False
+            self._http_blobs[receiver] = (gen, driver, blob_id)
+            return True
 
-    def clear_http_blob(self, receiver: str, blob_id: str) -> None:
+    def abort_http_blob_slot(self, receiver: str, gen: int, confirm_nonce: Optional[str]) -> None:
         with self._progress_lock:
             cur = self._http_blobs.get(receiver)
-            if cur is not None and cur[1] == blob_id:
+            if cur is not None and cur[0] == gen:
                 self._http_blobs.pop(receiver, None)
+            if confirm_nonce is not None:
+                pending = self._pending_confirms.get(receiver)
+                if pending is not None and pending[1] == confirm_nonce:
+                    self._pending_confirms.pop(receiver, None)
+                    self._pending_confirm_bytes.pop(receiver, None)
 
-    def count_http_bytes_once(self, receiver: str, total_bytes: int) -> None:
+    def finish_http_blob(self, receiver: str, gen: int, ok: bool, total_bytes: int) -> Tuple[bool, bool]:
         should_count = False
         with self._progress_lock:
-            if receiver not in self._http_bytes_counted:
+            cur = self._http_blobs.get(receiver)
+            if cur is None or cur[0] != gen:
+                return False, False
+            self._http_blobs.pop(receiver, None)
+            if ok and receiver not in self._http_bytes_counted:
                 self._http_bytes_counted.add(receiver)
                 should_count = True
         if should_count:
             self.tx.add_total_bytes(total_bytes)
+        return True, should_count
 
     def release_http_blobs(self) -> None:
         with self._progress_lock:
             blobs = list(self._http_blobs.values())
             self._http_blobs.clear()
-        for driver, blob_id in blobs:
-            _invoke_cb_safely(self.tx.logger, f"release HTTP blob {blob_id}", driver.release_blob, blob_id)
+        for _gen, driver, blob_id in blobs:
+            if driver is not None and blob_id is not None:
+                _invoke_cb_safely(self.tx.logger, f"release HTTP blob {blob_id}", driver.release_blob, blob_id)
 
     def mark_active(self):
         self.tx.mark_active()
@@ -488,6 +508,8 @@ class _Ref:
         pending serve for the same receiver.
         """
         if not expect_confirm:
+            with self._progress_lock:
+                self._pending_confirm_bytes.pop(to_receiver, None)
             self.obj_downloaded(to_receiver, status)
             return None
         nonce = uuid.uuid4().hex
@@ -496,6 +518,7 @@ class _Ref:
                 # already finalized -- a late duplicate serve must not resurrect a provisional
                 return None
             self._pending_confirms[to_receiver] = (status, nonce)
+            self._pending_confirm_bytes.pop(to_receiver, None)
         return nonce
 
     def obj_confirmed(self, to_receiver: str, status: str, nonce: Optional[str]) -> bool:
@@ -2046,16 +2069,12 @@ class DownloadService:
                 if confirm_nonce is None:
                     return make_reply(ReturnCode.OK, body={"supported": False})
 
-            blob_id_box = [None]
+            gen = ref.begin_http_blob_slot(requester, total_bytes, expect_confirm)
 
             def _on_done(ok: bool) -> None:
-                bid = blob_id_box[0]
-                if bid is not None and not ref.is_active_http_blob(requester, bid):
+                is_active, _counted = ref.finish_http_blob(requester, gen, ok, total_bytes)
+                if not is_active:
                     return
-                if bid is not None:
-                    ref.clear_http_blob(requester, bid)
-                if ok:
-                    ref.count_http_bytes_once(requester, total_bytes)
                 if expect_confirm:
                     if ok:
                         return
@@ -2086,16 +2105,13 @@ class DownloadService:
                     keep_alive=keep_alive,
                 )
             except Exception as ex:
-                if confirm_nonce is not None:
-                    with ref._progress_lock:
-                        pending = ref._pending_confirms.get(requester)
-                        if pending is not None and pending[1] == confirm_nonce:
-                            ref._pending_confirms.pop(requester, None)
+                ref.abort_http_blob_slot(requester, gen, confirm_nonce)
                 cls._logger.warning(f"failed to register HTTP blob grant: {secure_format_exception(ex)}")
                 return make_reply(ReturnCode.OK, body={"supported": False})
 
-            blob_id_box[0] = blob_id
-            ref.register_http_blob(requester, driver, blob_id, total_bytes)
+            if not ref.attach_http_blob(requester, gen, driver, blob_id):
+                _invoke_cb_safely(cls._logger, f"release stale HTTP blob {blob_id}", driver.release_blob, blob_id)
+                return make_reply(ReturnCode.OK, body={"supported": False})
 
             body = {
                 "supported": True,
