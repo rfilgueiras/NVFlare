@@ -1200,6 +1200,82 @@ class TestDownloadService:
         ]
         assert events[-1]["bytes_done"] == 0
 
+    def test_monitor_tx_survives_unexpected_exception(self, caplog):
+        import logging
+
+        from nvflare.fuel.f3.streaming.download_service import _Transaction
+
+        service = make_isolated_download_service()
+        service._logger = logging.getLogger("test_download_monitor")
+        released = []
+
+        class TrackingDownloadable(MockDownloadable):
+            def release(self):
+                released.append(True)
+                super().release()
+
+        tx = _Transaction(timeout=0.0, num_receivers=1)
+        tx.tid = "tx-expired"
+        tx.last_active_time = 0.0
+        tx.add_object(TrackingDownloadable([b"x"]), ref_id="ref-expired")
+        service._tx_table[tx.tid] = tx
+        service._outcome_owners[tx.tid] = tx
+        calls = {"expire": 0, "sleep": 0}
+
+        def flaky_expire(_now):
+            calls["expire"] += 1
+            if calls["expire"] == 1:
+                raise RuntimeError("boom")
+
+        class _StopLoop(BaseException):
+            pass
+
+        def stop_on_second_sleep(_secs):
+            calls["sleep"] += 1
+            if calls["sleep"] >= 2:
+                raise _StopLoop()
+
+        caplog.set_level("ERROR")
+        with (
+            patch.object(service, "_expire_outcomes", side_effect=flaky_expire),
+            patch("nvflare.fuel.f3.streaming.download_service.time.sleep", side_effect=stop_on_second_sleep),
+        ):
+            with pytest.raises(_StopLoop):
+                service._monitor_tx()
+
+        assert calls["expire"] == 2
+        assert "boom" in caplog.text
+        assert tx._settlement_complete is True
+        assert released == [True]
+        assert tx.tid not in service._terminating_txs
+
+    def test_finished_refs_and_tx_outcomes_stay_bounded(self, monkeypatch):
+        from nvflare.fuel.f3.streaming import download_service as ds_module
+        from nvflare.fuel.f3.streaming.download_service import _Transaction
+
+        monkeypatch.setattr(ds_module, "_MAX_FINISHED_REFS", 3)
+        monkeypatch.setattr(ds_module, "_MAX_TX_OUTCOMES", 3)
+        service = make_isolated_download_service()
+
+        for i in range(6):
+            tx = _Transaction(timeout=10.0, num_receivers=1)
+            tx.tid = f"tx-{i}"
+            tx.add_object(MockDownloadable([b"x"]), ref_id=f"ref-{i}")
+            service._tx_table[tx.tid] = tx
+            service._delete_tx(tx, tombstone_finished_refs=True)
+            service._outcome_owners[tx.tid] = tx
+            outcome = compute_transfer_outcome(
+                tx_id=tx.tid,
+                done_status=TransactionDoneStatus.FINISHED,
+                num_receivers=1,
+                refs=[],
+                timestamp=1.0,
+            )
+            service._record_outcome(outcome, tx=tx)
+
+        assert [download_ref_label(k) for k in service._finished_refs.keys()] == ["ref-3", "ref-4", "ref-5"]
+        assert list(service._tx_outcomes.keys()) == ["tx-3", "tx-4", "tx-5"]
+
 
 @pytest.fixture(autouse=True)
 def _isolate_module_clock(monkeypatch):

@@ -17,6 +17,7 @@ from typing import Any, List, Optional, Tuple
 import numpy as np
 
 from nvflare.fuel.f3.cellnet.cell import Cell
+from nvflare.fuel.f3.comm_config import CommConfigurator
 from nvflare.fuel.f3.streaming.cacheable import CacheableObject, ItemConsumer
 from nvflare.fuel.f3.streaming.download_service import download_object
 from nvflare.fuel.f3.streaming.obj_downloader import ObjectDownloader
@@ -26,10 +27,12 @@ _TWO_MB = 2 * 1024 * 1024
 
 class ArrayDownloadable(CacheableObject):
 
-    def __init__(self, arrays: dict[str, np.ndarray], max_chunk_size: int):
+    def __init__(self, arrays: dict[str, np.ndarray], max_chunk_size: int, max_cache_bytes: Optional[int] = None):
         self.size = len(arrays)
         self.keys = list(arrays.keys())
-        super().__init__(arrays, max_chunk_size)
+        if max_cache_bytes is None:
+            max_cache_bytes = CommConfigurator().get_streaming_max_cache_bytes()
+        super().__init__(arrays, max_chunk_size, max_cache_bytes=max_cache_bytes)
 
     def get_item_count(self) -> int:
         return self.size
