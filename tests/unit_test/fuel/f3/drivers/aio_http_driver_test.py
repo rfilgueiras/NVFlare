@@ -50,7 +50,7 @@ def test_connect_sets_finite_receive_limit(monkeypatch):
         try:
             await asyncio.to_thread(driver.connect, connector)
             session.ws_connect.assert_called_once_with(
-                "ws://localhost:8002/f3", ssl_context=None, max_msg_size=MAX_FRAME_SIZE
+                "ws://localhost:8002/f3", ssl_context=None, max_msg_size=MAX_FRAME_SIZE, compress=0
             )
             assert 0 < MAX_FRAME_SIZE <= 2 * 1024**3
             driver._connection_handler.assert_awaited_once_with(websocket)

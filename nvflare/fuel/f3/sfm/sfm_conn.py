@@ -191,7 +191,7 @@ class SfmConnection:
             bool(payload)
             and len(payload) >= _SCATTER_GATHER_THRESHOLD
             and isinstance(self.conn, Connection)
-            and type(self.conn).send_frame_parts is not Connection.send_frame_parts
+            and self.conn.supports_send_frame_parts()
         )
 
         if use_parts:
@@ -227,9 +227,9 @@ class SfmConnection:
 
     def get_send_stall_seconds(self) -> float:
         with self.send_state_lock:
-            if self.send_started_at <= 0.0:
-                return 0.0
-            return time.monotonic() - self.send_started_at
+            local_stall = 0.0 if self.send_started_at <= 0.0 else time.monotonic() - self.send_started_at
+        conn_stall = self.conn.get_send_stall_seconds() if isinstance(self.conn, Connection) else 0.0
+        return max(local_stall, conn_stall)
 
     @staticmethod
     def headers_to_bytes(headers: Optional[dict]) -> Optional[bytes]:

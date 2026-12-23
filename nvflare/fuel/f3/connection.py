@@ -141,6 +141,12 @@ class Connection(ABC):
             offset += n
         self.send_frame(buf)
 
+    def supports_send_frame_parts(self) -> bool:
+        return type(self).send_frame_parts is not Connection.send_frame_parts
+
+    def get_send_stall_seconds(self) -> float:
+        return 0.0
+
     def register_frame_receiver(self, receiver: FrameReceiver):
         """Register frame receiver
 

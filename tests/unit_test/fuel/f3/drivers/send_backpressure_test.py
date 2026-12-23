@@ -21,7 +21,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from nvflare.fuel.f3.drivers.aio_conn import AioConnection
-from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
+from nvflare.fuel.f3.drivers.aio_context import (
+    DEFAULT_SEND_MAX_FRAMES,
+    AioContext,
+    AsyncSendWindow,
+    run_coro_backpressure,
+)
 from nvflare.fuel.f3.drivers.aio_grpc_driver import AioStreamSession
 from nvflare.fuel.f3.drivers.aio_http_driver import WsConnection
 from nvflare.fuel.f3.drivers.grpc.qq import QQ, QueueClosed
@@ -215,6 +220,7 @@ def test_ws_connection_send_backpressure_unblocks_on_close():
     ctx, loop_thread = _start_aio_context("ws_backpressure_test")
     try:
         ws = MagicMock()
+        ws._writer = None
         ws.get_extra_info.return_value = None
         entered = threading.Event()
         release = asyncio.Event()
@@ -232,20 +238,63 @@ def test_ws_connection_send_backpressure_unblocks_on_close():
 
         finished = threading.Event()
 
-        def send_one():
+        def flood_window():
             try:
-                conn.send_frame(b"ws-frame")
+                for _ in range(DEFAULT_SEND_MAX_FRAMES + 1):
+                    conn.send_frame(b"ws-frame")
             finally:
                 finished.set()
 
-        worker = threading.Thread(target=send_one, daemon=True)
+        worker = threading.Thread(target=flood_window, daemon=True)
         worker.start()
         assert entered.wait(timeout=5)
-        assert not finished.wait(timeout=0.15), "WsConnection.send_frame should wait for stalled send"
+        assert not finished.wait(timeout=0.15), "WsConnection.send_frame should block when send window is full"
+        assert conn.get_send_stall_seconds() > 0.05
 
         conn.close()
         assert finished.wait(timeout=5)
+        assert conn.get_send_stall_seconds() == 0.0
         ctx.loop.call_soon_threadsafe(release.set)
+    finally:
+        _stop_aio_context(ctx, loop_thread)
+
+
+def test_async_send_window_pipelines_preserves_fifo_and_propagates_errors():
+    ctx, loop_thread = _start_aio_context("send_window_fifo_test")
+    try:
+        received = []
+        fail_next = False
+
+        async def send_item(item):
+            await asyncio.sleep(0.005)
+            if fail_next:
+                raise RuntimeError("boom")
+            received.append(item)
+
+        errors = []
+        window = AsyncSendWindow(ctx, send_item, lambda: False, on_error=errors.append, max_frames=4, max_bytes=1024)
+        for i in range(4):
+            window.enqueue(i, 10)
+        assert received == [], "window should return immediately while frames are pipelined"
+
+        deadline = time.monotonic() + 5.0
+        while len(received) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert received == [0, 1, 2, 3]
+
+        fail_next = True
+        window.enqueue(99, 10)
+        deadline = time.monotonic() + 5.0
+        while not errors and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(errors) == 1
+        assert str(errors[0]) == "boom"
+
+        try:
+            window.enqueue(100, 10)
+            raise AssertionError("expected pending error to propagate")
+        except RuntimeError as ex:
+            assert str(ex) == "boom"
     finally:
         _stop_aio_context(ctx, loop_thread)
 

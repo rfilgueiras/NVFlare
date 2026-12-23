@@ -100,14 +100,30 @@ def _payload_size(payload) -> int:
     return len(payload)
 
 
+def _snapshot_item(item):
+    if isinstance(item, bytes):
+        return item
+    if (
+        isinstance(item, memoryview)
+        and item.readonly
+        and item.c_contiguous
+        and item.ndim == 1
+        and isinstance(item.obj, bytes)
+    ):
+        if item.nbytes == len(item.obj) and item.format == "B":
+            return item.obj
+        return memoryview(item).cast("B")
+    return bytes(item)
+
+
 def _snapshot_payload(payload):
     if payload is None:
         return None
 
     if isinstance(payload, list):
-        return [bytes(item) for item in payload]
+        return [_snapshot_item(item) for item in payload]
 
-    return bytes(payload)
+    return _snapshot_item(payload)
 
 
 class ReliableRetryScheduler:
@@ -457,6 +473,7 @@ class TxTask(StreamTaskSpec):
                         return False
 
                     pending_message_size = _payload_size(message.payload)
+                    was_empty = not self.pending_messages
                     self.pending_messages[self.seq] = None, curr_time, message
                     self.pending_send_errors[self.seq] = None
                     self.pending_message_bytes += pending_message_size
@@ -471,7 +488,8 @@ class TxTask(StreamTaskSpec):
                         over_limit_error = StreamError(msg)
 
                 if not over_limit_error:
-                    reliable_retry_scheduler.wakeup()
+                    if was_empty:
+                        reliable_retry_scheduler.wakeup()
                     errors = self.cell.fire_and_forget(
                         STREAM_CHANNEL,
                         STREAM_DATA_TOPIC,
@@ -500,6 +518,7 @@ class TxTask(StreamTaskSpec):
             if self.reliable:
                 log_fn = log.debug if self.optional and error == ReturnCode.TARGET_UNREACHABLE else log.error
                 log_fn(f"{msg}, will retry in {self.retry_wait} seconds")
+                reliable_retry_scheduler.wakeup()
             else:
                 self.stop(self._new_send_error(msg, error))
                 return False

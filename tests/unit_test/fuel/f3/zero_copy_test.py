@@ -224,18 +224,133 @@ def test_aio_conn_send_frame_parts_snapshots_mutable_buffers_only():
 
     immutable = b"immutable-payload"
     immutable_view = memoryview(immutable)
+    immutable_slice = immutable_view[2:10]
     mutable = bytearray(b"original-bytes")
     mutable_ro_source = bytearray(b"readonly-view!")
     mutable_ro_view = memoryview(mutable_ro_source).toreadonly()
-    conn.send_frame_parts([mutable, mutable_ro_view, immutable_view, immutable])
+    non_contiguous = memoryview(b"0123456789")[::2]
+    conn.send_frame_parts([mutable, mutable_ro_view, immutable_view, immutable_slice, non_contiguous, immutable])
     mutable[:] = b"MUTATED!!bytes"
     mutable_ro_source[:] = b"CORRUPTED!!!!!"
 
     asyncio.run(captured_coros[0])
     assert conn.writer.parts[0] == b"original-bytes"
     assert conn.writer.parts[1] == b"readonly-view!"
-    assert conn.writer.parts[2] is immutable_view
-    assert conn.writer.parts[3] is immutable
+    assert conn.writer.parts[2] is immutable
+    assert isinstance(conn.writer.parts[3], memoryview) and conn.writer.parts[3].obj is immutable
+    assert conn.writer.parts[4] == b"02468"
+    assert conn.writer.parts[5] is immutable
+
+
+def test_ws_connection_send_frame_parts_single_binary_message_roundtrip():
+    import aiohttp
+    from aiohttp import web
+
+    from nvflare.fuel.f3.drivers.aio_context import AioContext
+    from nvflare.fuel.f3.drivers.aio_http_driver import WsConnection
+
+    ctx = AioContext("ws_parts_roundtrip")
+    t = threading.Thread(target=ctx.run_aio_loop, daemon=True)
+    t.start()
+    assert ctx.ready.wait(timeout=5)
+    try:
+        header = bytearray(b"HDR!" + b"H" * 12)
+        backing = b"A" * 1000 + b"B" * 2000 + b"C" * 500
+        payload_slice = memoryview(backing)[500:2500]
+        non_contig = memoryview(b"0123456789" * 200)[::2]
+        received = []
+        done = threading.Event()
+        server_port = {}
+
+        async def handler(request):
+            ws = web.WebSocketResponse(compress=False, writer_limit=4 * 1024 * 1024)
+            await ws.prepare(request)
+            conn = WsConnection(ws, ctx, _connector(), None)
+            assert conn.supports_send_frame_parts()
+            conn.send_frame_parts([header, payload_slice])
+            header[:] = b"X" * len(header)
+            conn.send_frame_parts([b"tiny", b"-msg"])
+            conn.send_frame_parts([b"N" * 1024, non_contig])
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while conn.get_send_stall_seconds() > 0 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            await ws.close()
+            return ws
+
+        async def run_client():
+            app = web.Application()
+            app.router.add_get("/f3", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            server_port["port"] = site._server.sockets[0].getsockname()[1]
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(f"http://127.0.0.1:{server_port['port']}/f3", compress=0) as ws:
+                        async for msg in ws:
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                received.append(msg.data)
+            finally:
+                await runner.cleanup()
+                done.set()
+
+        ctx.run_coro(run_client()).result(timeout=10)
+        assert done.wait(timeout=5)
+        assert len(received) == 3
+        assert received[0] == b"HDR!" + b"H" * 12 + backing[500:2500]
+        assert received[1] == b"tiny-msg"
+        assert received[2] == b"N" * 1024 + (b"0123456789" * 200)[::2]
+    finally:
+        ctx.stop_aio_loop()
+        t.join(timeout=5)
+
+
+def test_tx_task_snapshot_payload_immutable_vs_mutable():
+    from nvflare.fuel.f3.streaming.byte_streamer import _snapshot_payload
+
+    raw = b"0123456789abcdef"
+    full_mv = memoryview(raw)
+    slice_mv = full_mv[4:12]
+    mutable = bytearray(b"hello world")
+    mutable_ro = memoryview(mutable).toreadonly()
+    non_contig = full_mv[::2]
+
+    assert _snapshot_payload(raw) is raw
+    assert _snapshot_payload(full_mv) is raw
+    snap_slice = _snapshot_payload(slice_mv)
+    assert isinstance(snap_slice, memoryview) and snap_slice.obj is raw
+    slice_mv.release()
+    assert snap_slice.tobytes() == b"456789ab"
+    assert _snapshot_payload(mutable) == b"hello world"
+    assert isinstance(_snapshot_payload(mutable), bytes)
+    assert _snapshot_payload(mutable_ro) == b"hello world"
+    mutable[:] = b"CHANGED!!!!"
+    assert _snapshot_payload(non_contig) == b"02468ace"
+    assert _snapshot_payload([full_mv, mutable])[0] is raw
+
+
+def test_tx_task_reliable_wakes_scheduler_only_on_empty_to_nonempty(monkeypatch):
+    from nvflare.fuel.f3.streaming import byte_streamer as bs_mod
+
+    wakeups = []
+    monkeypatch.setattr(bs_mod.reliable_retry_scheduler, "register", lambda _t: None)
+    monkeypatch.setattr(bs_mod.reliable_retry_scheduler, "unregister", lambda _t: None)
+    monkeypatch.setattr(bs_mod.reliable_retry_scheduler, "wakeup", lambda: wakeups.append(1))
+
+    cell = Mock()
+    cell.fire_and_forget.return_value = {}
+    task = TxTask(cell, 4, "ch", "tp", "peer", {}, _ListStream([b"aaaa", b"bbbb", b"cccc"]), True, False, False)
+    task.send_loop()
+    assert len(wakeups) == 2
+    assert len(task.pending_messages) == 3
+
+    wakeups.clear()
+    task.pending_messages.clear()
+    task.send_pending_buffer(final=False)
+    assert len(wakeups) == 1
+    task.send_pending_buffer(final=False)
+    assert len(wakeups) == 1
 
 
 def test_aio_conn_crafted_large_prefix_eof_does_not_preallocate():

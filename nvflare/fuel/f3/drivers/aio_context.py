@@ -15,11 +15,165 @@ import asyncio
 import os
 import threading
 import time
+from collections import deque
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Callable
+from typing import Callable, Optional
 
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.security.logging import secure_format_exception
+
+DEFAULT_SEND_MAX_FRAMES = 8
+DEFAULT_SEND_MAX_BYTES = 16 * 1024 * 1024
+
+
+def snapshot_immutable_part(part):
+    if isinstance(part, bytes):
+        return part
+    if isinstance(part, memoryview):
+        if part.readonly and part.c_contiguous and part.ndim == 1 and isinstance(part.obj, bytes):
+            if part.nbytes == len(part.obj) and part.format == "B":
+                return part.obj
+            return memoryview(part).cast("B")
+        return bytes(part)
+    if isinstance(part, bytearray):
+        return bytes(part)
+    return part
+
+
+class AsyncSendWindow:
+    """Bounded FIFO send queue drained by a single asyncio task on the AioContext loop."""
+
+    def __init__(
+        self,
+        aio_ctx: "AioContext",
+        async_send: Callable[[object], object],
+        is_closing: Callable[[], bool],
+        on_error: Optional[Callable[[Exception], None]] = None,
+        max_frames: int = DEFAULT_SEND_MAX_FRAMES,
+        max_bytes: int = DEFAULT_SEND_MAX_BYTES,
+    ):
+        self._aio_ctx = aio_ctx
+        self._async_send = async_send
+        self._is_closing = is_closing
+        self._on_error = on_error
+        self._max_frames = max_frames
+        self._max_bytes = max_bytes
+        self._cond = threading.Condition()
+        self._queue = deque()
+        self._inflight_bytes = 0
+        self._draining = False
+        self._closed = False
+        self._pending_error = None
+
+    def enqueue(self, item, size: int) -> None:
+        loop = self._aio_ctx.get_event_loop()
+        if loop.is_closed():
+            return
+        try:
+            if asyncio.get_running_loop() is loop:
+                with self._cond:
+                    if self._closed or self._is_closing():
+                        return
+                    self._queue.append((item, size, time.monotonic()))
+                    self._inflight_bytes += size
+                    if not self._draining:
+                        self._draining = True
+                        loop.create_task(self._drain())
+                return
+        except RuntimeError:
+            pass
+
+        with self._cond:
+            while (
+                not self._closed
+                and not self._is_closing()
+                and not loop.is_closed()
+                and (
+                    len(self._queue) >= self._max_frames
+                    or (self._queue and self._inflight_bytes + size > self._max_bytes)
+                )
+            ):
+                if self._pending_error is not None:
+                    err, self._pending_error = self._pending_error, None
+                    raise err
+                self._cond.wait(timeout=0.1)
+
+            if self._pending_error is not None:
+                err, self._pending_error = self._pending_error, None
+                raise err
+            if self._closed or self._is_closing() or loop.is_closed():
+                return
+
+            self._queue.append((item, size, time.monotonic()))
+            self._inflight_bytes += size
+            schedule = not self._draining
+            if schedule:
+                self._draining = True
+
+        if schedule:
+            try:
+                loop.call_soon_threadsafe(self._start_drain, loop)
+            except RuntimeError:
+                with self._cond:
+                    self._draining = False
+                    self._queue.clear()
+                    self._inflight_bytes = 0
+                    self._cond.notify_all()
+
+    def _start_drain(self, loop) -> None:
+        if loop.is_closed():
+            with self._cond:
+                self._draining = False
+                self._queue.clear()
+                self._inflight_bytes = 0
+                self._cond.notify_all()
+            return
+        loop.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while True:
+            with self._cond:
+                if self._closed or self._is_closing() or not self._queue:
+                    self._draining = False
+                    if self._closed or self._is_closing():
+                        self._queue.clear()
+                        self._inflight_bytes = 0
+                    self._cond.notify_all()
+                    return
+                item, size, _started_at = self._queue[0]
+
+            try:
+                await self._async_send(item)
+            except Exception as ex:
+                with self._cond:
+                    if self._pending_error is None:
+                        self._pending_error = ex
+                    self._queue.clear()
+                    self._inflight_bytes = 0
+                    self._draining = False
+                    self._cond.notify_all()
+                if self._on_error is not None:
+                    self._on_error(ex)
+                return
+
+            with self._cond:
+                if self._queue:
+                    self._queue.popleft()
+                    self._inflight_bytes = max(0, self._inflight_bytes - size)
+                self._cond.notify_all()
+
+    def get_oldest_inflight_seconds(self) -> float:
+        with self._cond:
+            if not self._queue:
+                return 0.0
+            return time.monotonic() - self._queue[0][2]
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._queue.clear()
+            self._inflight_bytes = 0
+            self._cond.notify_all()
 
 
 def run_coro_backpressure(aio_ctx: "AioContext", coro, is_closing: Callable[[], bool]):
