@@ -55,6 +55,7 @@ from nvflare.security.logging import secure_format_exception, secure_format_trac
 FRAME_THREAD_POOL_SIZE = 100
 CONN_THREAD_POOL_SIZE = 16
 MAX_PRE_HANDSHAKE_STREAM_QUEUES = 16
+STREAM_DRAIN_BATCH_SIZE = 8
 INIT_WAIT = 1
 MAX_WAIT = 10
 SILENT_RECONNECT_TIME = 5
@@ -615,32 +616,35 @@ class ConnManager(ConnMonitor):
             self._submit_stream_drain(sfm_conn, stream_key)
 
     def _drain_stream_frames(self, sfm_conn: SfmConnection, stream_key):
-        with sfm_conn.stream_lock:
-            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
-                sfm_conn.stream_queues.pop(stream_key, None)
-                sfm_conn.stream_dispatching.discard(stream_key)
-                return
-            queue = sfm_conn.stream_queues.get(stream_key)
-            if not queue:
-                sfm_conn.stream_queues.pop(stream_key, None)
-                sfm_conn.stream_dispatching.discard(stream_key)
-                return
-            frame, prefix, headers = queue.popleft()
-
-        resubmit = False
-        try:
-            self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
-        except Exception as ex:
-            log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
-            log.debug(secure_format_traceback())
-        finally:
+        processed = 0
+        while processed < STREAM_DRAIN_BATCH_SIZE:
             with sfm_conn.stream_lock:
-                queue = sfm_conn.stream_queues.get(stream_key)
-                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED or not queue:
+                if self.stopped or sfm_conn.conn.state is ConnState.CLOSED:
                     sfm_conn.stream_queues.pop(stream_key, None)
                     sfm_conn.stream_dispatching.discard(stream_key)
-                else:
-                    resubmit = True
+                    return
+                queue = sfm_conn.stream_queues.get(stream_key)
+                if not queue:
+                    sfm_conn.stream_queues.pop(stream_key, None)
+                    sfm_conn.stream_dispatching.discard(stream_key)
+                    return
+                frame, prefix, headers = queue.popleft()
+
+            try:
+                self.process_frame_task(sfm_conn, frame, prefix=prefix, headers=headers)
+            except Exception as ex:
+                log.error(f"Error processing ordered frame: {secure_format_exception(ex)}")
+                log.debug(secure_format_traceback())
+            processed += 1
+
+        resubmit = False
+        with sfm_conn.stream_lock:
+            queue = sfm_conn.stream_queues.get(stream_key)
+            if self.stopped or sfm_conn.conn.state is ConnState.CLOSED or not queue:
+                sfm_conn.stream_queues.pop(stream_key, None)
+                sfm_conn.stream_dispatching.discard(stream_key)
+            else:
+                resubmit = True
 
         if resubmit:
             self._submit_stream_drain(sfm_conn, stream_key)

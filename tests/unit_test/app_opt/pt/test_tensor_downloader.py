@@ -319,3 +319,69 @@ class TestTensorDownloadableBasic:
 
         assert TensorDownloadable(tensors=tensors, max_chunk_size=1024).max_cache_bytes == 4096
         assert TensorDownloadable(tensors=tensors, max_chunk_size=1024, max_cache_bytes=0).max_cache_bytes == 0
+
+
+class TestZeroCopySafetensorsLoader:
+    def test_roundtrip_zero_copy_bytearray_scalar_empty_and_no_warnings(self):
+        import warnings
+
+        from safetensors.torch import save as save_tensors
+
+        tensors = {
+            "scalar": torch.tensor(3.5, dtype=torch.float32),
+            "vec": torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+            "empty": torch.empty((0, 4), dtype=torch.float16),
+        }
+        buf = bytearray(save_tensors(tensors))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = tensor_downloader._load_safetensors_zero_copy(buf)
+        assert not caught
+        for k, expected in tensors.items():
+            torch.testing.assert_close(loaded[k], expected, rtol=0, atol=0)
+        assert loaded["vec"].data_ptr() >= torch.frombuffer(buf, dtype=torch.uint8).data_ptr()
+        loaded["vec"][0] = 99.0
+        loaded_from_bytes = tensor_downloader._load_safetensors_zero_copy(save_tensors({"vec": tensors["vec"]}))
+        torch.testing.assert_close(loaded_from_bytes["vec"], tensors["vec"], rtol=0, atol=0)
+
+    def test_unaligned_offset_and_validation_errors(self):
+        import json
+        import struct
+
+        # 1-byte U8 followed by unaligned F32 (offset 1)
+        hdr = {
+            "u": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
+            "f": {"dtype": "F32", "shape": [1], "data_offsets": [1, 5]},
+        }
+        hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) % 8
+        hdr_bytes += b" " * pad
+        payload = b"\x07" + struct.pack("<f", 2.5)
+        buf = bytearray(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + payload)
+        loaded = tensor_downloader._load_safetensors_zero_copy(buf)
+        assert loaded["u"].item() == 7
+        assert loaded["f"].item() == pytest.approx(2.5)
+
+        # Oversized header cap
+        oversized = struct.pack("<Q", tensor_downloader.MAX_SAFETENSORS_HEADER_BYTES + 1)
+        with pytest.raises(ValueError, match="exceeds"):
+            tensor_downloader._load_safetensors_zero_copy(bytearray(oversized))
+
+        # Overlapping ranges
+        bad_hdr = {
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]},
+        }
+        bad_hdr_bytes = json.dumps(bad_hdr, separators=(",", ":")).encode("utf-8")
+        bad_hdr_bytes += b" " * ((-len(bad_hdr_bytes)) % 8)
+        bad_buf = bytearray(struct.pack("<Q", len(bad_hdr_bytes)) + bad_hdr_bytes + b"\x00" * 16)
+        with pytest.raises(ValueError, match="overlapping"):
+            tensor_downloader._load_safetensors_zero_copy(bad_buf)
+
+        # Invalid byte length
+        len_hdr = {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}
+        len_hdr_bytes = json.dumps(len_hdr, separators=(",", ":")).encode("utf-8")
+        len_hdr_bytes += b" " * ((-len(len_hdr_bytes)) % 8)
+        len_buf = bytearray(struct.pack("<Q", len(len_hdr_bytes)) + len_hdr_bytes + b"\x00" * 4)
+        with pytest.raises(ValueError, match="byte length mismatch"):
+            tensor_downloader._load_safetensors_zero_copy(len_buf)
