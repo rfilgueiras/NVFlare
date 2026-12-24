@@ -219,6 +219,8 @@ class SfmConnection:
             try:
                 if use_parts:
                     self.conn.send_frame_parts(parts)
+                elif isinstance(self.conn, Connection):
+                    self.conn.send_owned_frame(buffer)
                 else:
                     self.conn.send_frame(buffer)
             finally:

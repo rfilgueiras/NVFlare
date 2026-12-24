@@ -11,10 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
-import math
 import os
-import struct
 import tempfile
 import threading
 import weakref
@@ -23,6 +20,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 from safetensors import safe_open
+from safetensors.torch import load as load_tensors
 from safetensors.torch import save as save_tensors
 
 from nvflare.app_common.utils.tensor_disk_offload_context import (
@@ -42,90 +40,8 @@ from .lazy_tensor_dict import _MODEL_ID, LazyTensorDict, _cleanup_temp_dir, _Laz
 from .tensor_file_ref import _TensorFileRef
 
 _TWO_MB = 2 * 1024 * 1024
-MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 _ACTIVE_DISK_TENSOR_CONSUMERS = weakref.WeakSet()
 _ACTIVE_DISK_TENSOR_CONSUMERS_LOCK = threading.Lock()
-
-_ST_TO_TORCH_DTYPE = {
-    "BOOL": torch.bool,
-    "U8": torch.uint8,
-    "I8": torch.int8,
-    "I16": torch.int16,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-}
-
-
-def _load_safetensors_zero_copy(buf) -> dict[str, torch.Tensor]:
-    if isinstance(buf, memoryview):
-        if buf.readonly or not buf.c_contiguous or buf.ndim != 1:
-            buf = bytearray(buf)
-    elif not isinstance(buf, bytearray):
-        buf = bytearray(buf)
-
-    if len(buf) < 8:
-        raise ValueError("truncated safetensors header length")
-    header_len = struct.unpack_from("<Q", buf, 0)[0]
-    if header_len > MAX_SAFETENSORS_HEADER_BYTES:
-        raise ValueError(f"safetensors header exceeds {MAX_SAFETENSORS_HEADER_BYTES} bytes")
-    data_base = 8 + header_len
-    if data_base > len(buf):
-        raise ValueError("truncated safetensors header")
-    mv = memoryview(buf)
-    header = json.loads(bytes(mv[8:data_base]))
-    if not isinstance(header, dict):
-        raise ValueError("safetensors header must be a JSON object")
-    data_len = len(buf) - data_base
-    out: dict[str, torch.Tensor] = {}
-    ranges: List[Tuple[int, int]] = []
-    for key, meta in header.items():
-        if key == "__metadata__":
-            continue
-        if not isinstance(key, str) or not isinstance(meta, dict):
-            raise ValueError(f"invalid metadata entry for tensor {key!r}")
-        raw_dtype = meta.get("dtype")
-        dtype = _ST_TO_TORCH_DTYPE.get(raw_dtype) if isinstance(raw_dtype, str) else None
-        if dtype is None:
-            raise ValueError(f"unsupported safetensors dtype {raw_dtype!r}")
-        raw_shape = meta.get("shape")
-        if not isinstance(raw_shape, list) or any(type(d) is not int or d < 0 for d in raw_shape):
-            raise ValueError(f"invalid shape for tensor {key!r}")
-        shape = tuple(raw_shape)
-        raw_offsets = meta.get("data_offsets")
-        if (
-            not isinstance(raw_offsets, list)
-            or len(raw_offsets) != 2
-            or type(raw_offsets[0]) is not int
-            or type(raw_offsets[1]) is not int
-        ):
-            raise ValueError(f"invalid data_offsets for tensor {key!r}")
-        start, end = raw_offsets
-        if not (0 <= start <= end <= data_len):
-            raise ValueError(f"invalid data_offsets for tensor {key!r}")
-        numel = math.prod(shape) if shape else 1
-        elem_size = torch.empty((), dtype=dtype).element_size()
-        if end - start != numel * elem_size:
-            raise ValueError(f"byte length mismatch for tensor {key!r}")
-        if end > start:
-            ranges.append((start, end))
-        if numel == 0:
-            out[key] = torch.empty(shape, dtype=dtype)
-        elif (data_base + start) % elem_size == 0:
-            out[key] = torch.frombuffer(buf, dtype=dtype, count=numel, offset=data_base + start).reshape(shape)
-        else:
-            raw = bytearray(mv[data_base + start : data_base + end])
-            out[key] = torch.frombuffer(raw, dtype=dtype, count=numel).reshape(shape)
-    ranges.sort()
-    prev_end = 0
-    for start, end in ranges:
-        if start < prev_end:
-            raise ValueError("overlapping tensor byte ranges in safetensors header")
-        prev_end = end
-    return out
 
 
 def cleanup_active_disk_tensor_downloads(reason: str = "download aborted", root_dir: Optional[str] = None) -> None:
@@ -264,7 +180,7 @@ class TensorConsumer(ItemConsumer):
 
         tensors = {}
         for item in items:
-            td = _load_safetensors_zero_copy(item)
+            td = load_tensors(item)
             if not isinstance(td, dict):
                 raise ValueError("cannot load received bytes to tensors")
             tensors.update(td)

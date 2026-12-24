@@ -21,7 +21,7 @@ from typing import Any, Sequence, Union
 
 from nvflare.fuel.f3.comm_config import CommConfigurator
 from nvflare.fuel.f3.comm_error import CommError
-from nvflare.fuel.f3.connection import BytesAlike, Connection
+from nvflare.fuel.f3.connection import BytesAlike, Connection, OwnedByteArray
 from nvflare.fuel.f3.drivers.driver import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.drivers.net_utils import MAX_FRAME_SIZE
@@ -191,7 +191,7 @@ class SocketConnection(Connection):
         if prefix.length > MAX_FRAME_SIZE:
             raise CommError(CommError.BAD_DATA, f"Frame exceeds limit ({prefix.length} > {MAX_FRAME_SIZE}")
 
-        frame = bytearray(prefix.length)
+        frame = OwnedByteArray(prefix.length)
         frame[0:PREFIX_LEN] = prefix_buf
         self.read_into(frame, PREFIX_LEN, prefix.length - PREFIX_LEN)
 

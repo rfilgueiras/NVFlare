@@ -19,6 +19,7 @@ from collections import deque
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Callable, Optional
 
+from nvflare.fuel.f3.connection import OwnedByteArray
 from nvflare.fuel.utils.log_utils import get_obj_logger
 from nvflare.security.logging import secure_format_exception
 
@@ -26,16 +27,17 @@ DEFAULT_SEND_MAX_FRAMES = 8
 DEFAULT_SEND_MAX_BYTES = 16 * 1024 * 1024
 
 
-def snapshot_immutable_part(part):
-    if isinstance(part, bytes):
+def snapshot_immutable_part(part, owned: bool = False):
+    if isinstance(part, bytes) or isinstance(part, OwnedByteArray):
         return part
-    if isinstance(part, memoryview):
-        if part.readonly and part.c_contiguous and part.ndim == 1 and isinstance(part.obj, bytes):
-            if part.nbytes == len(part.obj) and part.format == "B":
-                return part.obj
-            return memoryview(part).cast("B")
-        return bytes(part)
     if isinstance(part, bytearray):
+        return part if owned else bytes(part)
+    if isinstance(part, memoryview):
+        if part.c_contiguous and part.ndim == 1 and part.itemsize == 1:
+            if (part.readonly and isinstance(part.obj, bytes)) or isinstance(part.obj, OwnedByteArray):
+                if part.nbytes == len(part.obj) and part.format == "B":
+                    return part.obj
+                return memoryview(part).cast("B")
         return bytes(part)
     return part
 
@@ -69,19 +71,25 @@ class AsyncSendWindow:
         loop = self._aio_ctx.get_event_loop()
         if loop.is_closed():
             return
+        on_loop = False
         try:
-            if asyncio.get_running_loop() is loop:
-                with self._cond:
-                    if self._closed or self._is_closing():
-                        return
-                    self._queue.append((item, size, time.monotonic()))
-                    self._inflight_bytes += size
-                    if not self._draining:
-                        self._draining = True
-                        loop.create_task(self._drain())
-                return
+            on_loop = asyncio.get_running_loop() is loop
         except RuntimeError:
             pass
+        if on_loop:
+            with self._cond:
+                if self._pending_error is not None:
+                    err, self._pending_error = self._pending_error, None
+                    raise err
+                if self._closed or self._is_closing():
+                    return
+                # shortcut: loop-thread sends bypass max_frames/max_bytes to avoid self-deadlock, move loop senders off-thread if loop callers burst bulk frames
+                self._queue.append((item, size, time.monotonic()))
+                self._inflight_bytes += size
+                if not self._draining:
+                    self._draining = True
+                    loop.create_task(self._drain())
+            return
 
         with self._cond:
             while (

@@ -306,6 +306,145 @@ def test_ws_connection_send_frame_parts_single_binary_message_roundtrip():
         t.join(timeout=5)
 
 
+def test_ws_connection_send_frame_parts_non_byte_memoryview_preserves_length():
+    import array
+
+    import aiohttp
+    from aiohttp import web
+
+    from nvflare.fuel.f3.drivers.aio_context import AioContext
+    from nvflare.fuel.f3.drivers.aio_http_driver import WsConnection
+
+    ctx = AioContext("ws_parts_uint32")
+    t = threading.Thread(target=ctx.run_aio_loop, daemon=True)
+    t.start()
+    assert ctx.ready.wait(timeout=5)
+    try:
+        arr = array.array("I", range(400))
+        expected = b"\x00" * 16 + arr.tobytes()
+        received = []
+
+        async def handler(request):
+            ws = web.WebSocketResponse(compress=False, writer_limit=4 * 1024 * 1024)
+            await ws.prepare(request)
+            conn = WsConnection(ws, ctx, _connector(), None)
+            conn.send_frame_parts([b"\x00" * 16, memoryview(arr)])
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while conn.get_send_stall_seconds() > 0 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            await ws.close()
+            return ws
+
+        async def run_client():
+            app = web.Application()
+            app.router.add_get("/f3", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(f"http://127.0.0.1:{port}/f3", compress=0) as ws:
+                        async for msg in ws:
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                received.append(msg.data)
+            finally:
+                await runner.cleanup()
+
+        ctx.run_coro(run_client()).result(timeout=10)
+        assert len(received) == 1
+        assert len(received[0]) == len(expected) == 1616
+        assert received[0] == expected
+    finally:
+        ctx.stop_aio_loop()
+        t.join(timeout=5)
+
+
+def test_ws_connection_send_frame_parts_does_not_interleave_with_ping():
+    import aiohttp
+    from aiohttp import web
+
+    from nvflare.fuel.f3.drivers.aio_context import AioContext
+    from nvflare.fuel.f3.drivers.aio_http_driver import WsConnection
+
+    ctx = AioContext("ws_parts_ping")
+    t = threading.Thread(target=ctx.run_aio_loop, daemon=True)
+    t.start()
+    assert ctx.ready.wait(timeout=5)
+    try:
+        header = b"H" * 32
+        payload = bytes(range(256)) * 64
+        expected = header + payload
+        num_frames = 12
+        received = []
+
+        async def handler(request):
+            ws = web.WebSocketResponse(compress=False, autoping=True, writer_limit=4 * 1024 * 1024)
+            await ws.prepare(request)
+            conn = WsConnection(ws, ctx, _connector(), None)
+
+            def push():
+                for _ in range(num_frames):
+                    conn.send_frame_parts([header, payload])
+
+            sender = threading.Thread(target=push, daemon=True)
+            sender.start()
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.CLOSE:
+                    break
+            sender.join(timeout=5)
+            return ws
+
+        async def run_client():
+            app = web.Application()
+            app.router.add_get("/f3", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.ws_connect(f"http://127.0.0.1:{port}/f3", compress=0) as ws:
+                        for i in range(6):
+                            await ws.ping(f"p{i}".encode())
+                        while len(received) < num_frames:
+                            msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                received.append(msg.data)
+                        await ws.close()
+            finally:
+                await runner.cleanup()
+
+        ctx.run_coro(run_client()).result(timeout=10)
+        assert len(received) == num_frames
+        assert all(frame == expected for frame in received)
+    finally:
+        ctx.stop_aio_loop()
+        t.join(timeout=5)
+
+
+def test_snapshot_immutable_part_respects_ownership():
+    from nvflare.fuel.f3.connection import OwnedByteArray
+    from nvflare.fuel.f3.drivers.aio_context import snapshot_immutable_part
+
+    borrowed = bytearray(b"borrowed-data")
+    snap = snapshot_immutable_part(borrowed)
+    borrowed[:] = b"MUTATED!!data"
+    assert snap == b"borrowed-data"
+    assert isinstance(snap, bytes)
+
+    owned = bytearray(b"owned-data")
+    assert snapshot_immutable_part(owned, owned=True) is owned
+
+    inbound = OwnedByteArray(b"inbound-relay-frame")
+    assert snapshot_immutable_part(inbound) is inbound
+    inbound_slice = memoryview(inbound)[8:]
+    snap_slice = snapshot_immutable_part(inbound_slice)
+    assert isinstance(snap_slice, memoryview) and snap_slice.obj is inbound
+
+
 def test_tx_task_snapshot_payload_immutable_vs_mutable():
     from nvflare.fuel.f3.streaming.byte_streamer import _snapshot_payload
 

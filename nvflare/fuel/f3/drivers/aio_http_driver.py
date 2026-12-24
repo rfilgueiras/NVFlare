@@ -45,13 +45,29 @@ _PACK_LEN3 = struct.Struct("!BBQ").pack
 
 
 def _can_write_unmasked_parts(writer) -> bool:
-    return writer is not None and not writer.use_mask and not writer.compress
+    if writer is None:
+        return False
+    use_mask = getattr(writer, "use_mask", None)
+    compress = getattr(writer, "compress", None)
+    transport = getattr(writer, "transport", None)
+    protocol = getattr(writer, "protocol", None)
+    if use_mask is not False or compress != 0 or transport is None or protocol is None:
+        return False
+    return (
+        isinstance(getattr(writer, "_closing", None), bool)
+        and isinstance(getattr(writer, "_output_size", None), int)
+        and isinstance(getattr(writer, "_limit", None), int)
+        and hasattr(transport, "write")
+        and hasattr(transport, "is_closing")
+        and isinstance(getattr(protocol, "_paused", None), bool)
+        and callable(getattr(protocol, "_drain_helper", None))
+    )
 
 
 def _is_contiguous_1d_bytes_like(part) -> bool:
     if isinstance(part, (bytes, bytearray)):
         return True
-    return isinstance(part, memoryview) and part.c_contiguous and part.ndim == 1
+    return isinstance(part, memoryview) and part.c_contiguous and part.ndim == 1 and part.itemsize == 1
 
 
 class WsConnection(Connection):
@@ -88,10 +104,10 @@ class WsConnection(Connection):
     def get_send_stall_seconds(self) -> float:
         return self._send_window.get_oldest_inflight_seconds()
 
-    def send_frame(self, frame: BytesAlike):
+    def send_frame(self, frame: BytesAlike, owned: bool = False):
         if self.closing:
             return
-        safe_frame = snapshot_immutable_part(frame)
+        safe_frame = snapshot_immutable_part(frame, owned=owned)
         try:
             self._send_window.enqueue((False, safe_frame), len(safe_frame))
         except Exception as ex:
@@ -99,19 +115,22 @@ class WsConnection(Connection):
                 log.error(f"Error sending frame for connection {self}, closing: {secure_format_exception(ex)}")
                 self.close()
 
+    def send_owned_frame(self, frame: BytesAlike):
+        self.send_frame(frame, owned=True)
+
     def send_frame_parts(self, parts: Sequence[BytesAlike]):
         if self.closing:
             return
         writer = getattr(self.websocket, "_writer", None)
-        total_len = sum(len(p) for p in parts)
-        if (
-            not _can_write_unmasked_parts(writer)
-            or total_len < _WS_PARTS_THRESHOLD
-            or not all(_is_contiguous_1d_bytes_like(p) for p in parts)
-        ):
-            super().send_frame_parts(parts)
+        if not _can_write_unmasked_parts(writer) or not all(_is_contiguous_1d_bytes_like(p) for p in parts):
+            normalized = [bytes(p) if isinstance(p, memoryview) and p.itemsize != 1 else p for p in parts]
+            super().send_frame_parts(normalized)
             return
         safe_parts = [snapshot_immutable_part(p) for p in parts]
+        total_len = sum(len(p) for p in safe_parts)
+        if total_len < _WS_PARTS_THRESHOLD:
+            super().send_frame_parts(safe_parts)
+            return
         try:
             self._send_window.enqueue((True, (safe_parts, total_len)), total_len)
         except Exception as ex:

@@ -299,6 +299,53 @@ def test_async_send_window_pipelines_preserves_fifo_and_propagates_errors():
         _stop_aio_context(ctx, loop_thread)
 
 
+def test_async_send_window_loop_thread_surfaces_pending_error():
+    async def run():
+        ctx = AioContext("send_window_loop_err_test")
+        ctx.loop = asyncio.get_running_loop()
+        ctx.ready.set()
+
+        failed = asyncio.Event()
+
+        async def fail(_item):
+            failed.set()
+            raise RuntimeError("loop-boom")
+
+        window = AsyncSendWindow(ctx, fail, lambda: False, max_frames=2, max_bytes=1024)
+        window.enqueue(b"one", 3)
+        await failed.wait()
+        await asyncio.sleep(0)
+
+        try:
+            window.enqueue(b"two", 3)
+            raise AssertionError("expected pending error on loop thread")
+        except RuntimeError as ex:
+            assert str(ex) == "loop-boom"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_aio_connection_closes_on_send_error():
+    async def run():
+        ctx = AioContext("aio_conn_send_err_close_test")
+        ctx.loop = asyncio.get_running_loop()
+        ctx.ready.set()
+        connector = MagicMock()
+        connector.driver.is_stopping.return_value = False
+        writer = MagicMock()
+        writer.get_extra_info.return_value = None
+        writer.write.side_effect = BrokenPipeError("broken pipe")
+        conn = AioConnection(connector, ctx, MagicMock(), writer)
+
+        conn.send_frame(b"boom")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert conn.closing
+        writer.close.assert_called_once()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 def test_run_coro_backpressure_exits_when_loop_is_closed():
     loop = asyncio.new_event_loop()
     loop.close()

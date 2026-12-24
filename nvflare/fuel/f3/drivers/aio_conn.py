@@ -17,7 +17,7 @@ from concurrent.futures import Future
 from typing import Sequence
 
 from nvflare.fuel.f3.comm_error import CommError
-from nvflare.fuel.f3.connection import BytesAlike, Connection
+from nvflare.fuel.f3.connection import BytesAlike, Connection, OwnedByteArray
 from nvflare.fuel.f3.drivers.aio_context import AioContext, AsyncSendWindow, snapshot_immutable_part
 from nvflare.fuel.f3.drivers.connector_info import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
@@ -108,15 +108,19 @@ class AioConnection(Connection):
         send_window = getattr(self, "_send_window", None)
         return send_window.get_oldest_inflight_seconds() if send_window is not None else 0.0
 
-    def send_frame(self, frame: BytesAlike):
+    def send_frame(self, frame: BytesAlike, owned: bool = False):
         if self.closing:
             return
-        safe_frame = snapshot_immutable_part(frame)
+        safe_frame = snapshot_immutable_part(frame, owned=owned)
         try:
             self._send_window.enqueue((False, safe_frame), len(safe_frame))
         except Exception as ex:
             if not self.closing:
                 log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+                self.close()
+
+    def send_owned_frame(self, frame: BytesAlike):
+        self.send_frame(frame, owned=True)
 
     @staticmethod
     def _safe_parts(parts: Sequence[BytesAlike]):
@@ -135,10 +139,12 @@ class AioConnection(Connection):
         except Exception as ex:
             if not self.closing:
                 log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+                self.close()
 
     def _on_send_error(self, ex: Exception):
         if not self.closing:
             log.error(f"Error sending frame for connection {self}: {secure_format_exception(ex)}")
+            self.close()
 
     async def _async_send_item(self, item):
         is_parts, payload = item
@@ -188,12 +194,12 @@ class AioConnection(Connection):
             raise CommError(CommError.BAD_DATA, f"Frame exceeds limit ({prefix.length} > {MAX_FRAME_SIZE}")
 
         if prefix.length <= _PREALLOC_LIMIT:
-            frame = bytearray(prefix.length)
+            frame = OwnedByteArray(prefix.length)
             frame[0:PREFIX_LEN] = prefix_buf
             await self._read_into_with_progress(frame, PREFIX_LEN, prefix.length - PREFIX_LEN)
             return frame
 
-        frame = bytearray(prefix_buf)
+        frame = OwnedByteArray(prefix_buf)
         await self._read_growing_with_progress(frame, prefix.length)
         return frame
 
