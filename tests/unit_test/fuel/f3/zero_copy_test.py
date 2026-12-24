@@ -322,6 +322,10 @@ def test_ws_connection_send_frame_parts_non_byte_memoryview_preserves_length():
     try:
         arr = array.array("I", range(400))
         expected = b"\x00" * 16 + arr.tobytes()
+        raw_2d = bytes(range(256)) * 8
+        mv_2d = memoryview(raw_2d).cast("B", (512, 4))
+        assert mv_2d.itemsize == 1 and mv_2d.ndim == 2
+        expected_2d = b"\x01" * 16 + raw_2d
         received = []
 
         async def handler(request):
@@ -329,6 +333,7 @@ def test_ws_connection_send_frame_parts_non_byte_memoryview_preserves_length():
             await ws.prepare(request)
             conn = WsConnection(ws, ctx, _connector(), None)
             conn.send_frame_parts([b"\x00" * 16, memoryview(arr)])
+            conn.send_frame_parts([b"\x01" * 16, mv_2d])
             deadline = asyncio.get_running_loop().time() + 5.0
             while conn.get_send_stall_seconds() > 0 and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.01)
@@ -353,9 +358,11 @@ def test_ws_connection_send_frame_parts_non_byte_memoryview_preserves_length():
                 await runner.cleanup()
 
         ctx.run_coro(run_client()).result(timeout=10)
-        assert len(received) == 1
+        assert len(received) == 2
         assert len(received[0]) == len(expected) == 1616
         assert received[0] == expected
+        assert len(received[1]) == len(expected_2d) == 2064
+        assert received[1] == expected_2d
     finally:
         ctx.stop_aio_loop()
         t.join(timeout=5)

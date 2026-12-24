@@ -143,7 +143,7 @@ class Connection(ABC):
             n = len(part)
             buf[offset : offset + n] = part
             offset += n
-        self.send_frame(buf)
+        self.send_owned_frame(buf)
 
     def send_owned_frame(self, frame: BytesAlike):
         """Send an exclusively-owned frame buffer that the caller will not mutate or retain."""

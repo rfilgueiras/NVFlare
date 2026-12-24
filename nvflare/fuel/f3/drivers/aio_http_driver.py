@@ -123,7 +123,9 @@ class WsConnection(Connection):
             return
         writer = getattr(self.websocket, "_writer", None)
         if not _can_write_unmasked_parts(writer) or not all(_is_contiguous_1d_bytes_like(p) for p in parts):
-            normalized = [bytes(p) if isinstance(p, memoryview) and p.itemsize != 1 else p for p in parts]
+            normalized = [
+                bytes(p) if isinstance(p, memoryview) and not _is_contiguous_1d_bytes_like(p) else p for p in parts
+            ]
             super().send_frame_parts(normalized)
             return
         safe_parts = [snapshot_immutable_part(p) for p in parts]
