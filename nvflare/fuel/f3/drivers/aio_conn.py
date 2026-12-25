@@ -17,8 +17,8 @@ from concurrent.futures import Future
 from typing import Sequence
 
 from nvflare.fuel.f3.comm_error import CommError
-from nvflare.fuel.f3.connection import BytesAlike, Connection
-from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
+from nvflare.fuel.f3.connection import BytesAlike, Connection, OwnedByteArray
+from nvflare.fuel.f3.drivers.aio_context import AioContext, AsyncSendWindow, snapshot_immutable_part
 from nvflare.fuel.f3.drivers.connector_info import ConnectorInfo
 from nvflare.fuel.f3.drivers.driver_params import DriverParams
 from nvflare.fuel.f3.drivers.net_utils import MAX_FRAME_SIZE
@@ -44,6 +44,12 @@ class AioConnection(Connection):
         self.aio_ctx = aio_ctx
         self.closing = False
         self.secure = secure
+        self._send_window = AsyncSendWindow(
+            aio_ctx,
+            self._async_send_item,
+            lambda: self.closing,
+            on_error=self._on_send_error,
+        )
         self.conn_props = self._get_aio_properties()
 
     def get_conn_properties(self) -> dict:
@@ -74,6 +80,9 @@ class AioConnection(Connection):
             return
         self.writer.transport.abort()
         self.closing = True
+        send_window = getattr(self, "_send_window", None)
+        if send_window is not None:
+            send_window.close()
 
     def _close(self):
         # A graceful close can wait forever for a peer that stopped reading.
@@ -86,38 +95,63 @@ class AioConnection(Connection):
         if self.closing:
             return
         self.closing = True
+        send_window = getattr(self, "_send_window", None)
+        if send_window is not None:
+            send_window.close()
 
         if not self.writer:
             return
 
         self.writer.close()
 
-    def send_frame(self, frame: BytesAlike):
+    def get_send_stall_seconds(self) -> float:
+        send_window = getattr(self, "_send_window", None)
+        return send_window.get_oldest_inflight_seconds() if send_window is not None else 0.0
+
+    def send_frame(self, frame: BytesAlike, owned: bool = False):
         if self.closing:
             return
+        safe_frame = snapshot_immutable_part(frame, owned=owned)
         try:
-            run_coro_backpressure(self.aio_ctx, self._async_send_frame(frame), lambda: self.closing)
+            self._send_window.enqueue((False, safe_frame), len(safe_frame))
         except Exception as ex:
             if not self.closing:
                 log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+                self.close()
+
+    def send_owned_frame(self, frame: BytesAlike):
+        self.send_frame(frame, owned=True)
+
+    @staticmethod
+    def _safe_parts(parts: Sequence[BytesAlike]):
+        return [snapshot_immutable_part(p) for p in parts]
 
     def send_frame_parts(self, parts: Sequence[BytesAlike]):
         if self.closing:
             return
-        safe_parts = [
-            (
-                bytes(p)
-                if isinstance(p, bytearray)
-                or (isinstance(p, memoryview) and (not p.readonly or not isinstance(p.obj, bytes)))
-                else p
-            )
-            for p in parts
-        ]
+        safe_parts = self._safe_parts(parts)
         try:
-            run_coro_backpressure(self.aio_ctx, self._async_send_frame_parts(safe_parts), lambda: self.closing)
+            send_window = getattr(self, "_send_window", None)
+            if send_window is not None:
+                send_window.enqueue((True, safe_parts), sum(len(p) for p in safe_parts))
+            else:
+                self.aio_ctx.run_coro(self._async_send_frame_parts(safe_parts))
         except Exception as ex:
             if not self.closing:
                 log.error(f"Error calling send coroutine for connection {self}: {secure_format_exception(ex)}")
+                self.close()
+
+    def _on_send_error(self, ex: Exception):
+        if not self.closing:
+            log.error(f"Error sending frame for connection {self}: {secure_format_exception(ex)}")
+            self.close()
+
+    async def _async_send_item(self, item):
+        is_parts, payload = item
+        if is_parts:
+            await self._async_send_frame_parts(payload)
+        else:
+            await self._async_send_frame(payload)
 
     async def read_loop(self):
         try:
@@ -137,20 +171,12 @@ class AioConnection(Connection):
     # Internal methods
 
     async def _async_send_frame(self, frame: BytesAlike):
-        try:
-            self.writer.write(frame)
-            await self.writer.drain()
-        except Exception as ex:
-            if not self.closing:
-                log.error(f"Error sending frame for connection {self}: {secure_format_exception(ex)}")
+        self.writer.write(frame)
+        await self.writer.drain()
 
     async def _async_send_frame_parts(self, parts: Sequence[BytesAlike]):
-        try:
-            self.writer.writelines(parts)
-            await self.writer.drain()
-        except Exception as ex:
-            if not self.closing:
-                log.error(f"Error sending frame for connection {self}: {secure_format_exception(ex)}")
+        self.writer.writelines(parts)
+        await self.writer.drain()
 
     async def _async_read_frame(self):
         prefix_buf = bytearray(PREFIX_LEN)
@@ -168,12 +194,12 @@ class AioConnection(Connection):
             raise CommError(CommError.BAD_DATA, f"Frame exceeds limit ({prefix.length} > {MAX_FRAME_SIZE}")
 
         if prefix.length <= _PREALLOC_LIMIT:
-            frame = bytearray(prefix.length)
+            frame = OwnedByteArray(prefix.length)
             frame[0:PREFIX_LEN] = prefix_buf
             await self._read_into_with_progress(frame, PREFIX_LEN, prefix.length - PREFIX_LEN)
             return frame
 
-        frame = bytearray(prefix_buf)
+        frame = OwnedByteArray(prefix_buf)
         await self._read_growing_with_progress(frame, prefix.length)
         return frame
 

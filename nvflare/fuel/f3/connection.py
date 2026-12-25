@@ -31,6 +31,10 @@ conn_count = 0
 BytesAlike = Union[bytes, bytearray, memoryview, list]
 
 
+class OwnedByteArray(bytearray):
+    """Exclusively-owned bytearray whose receiver may retain or slice it without copying."""
+
+
 def create_connection_name():
     global lock, conn_count
     with lock:
@@ -139,7 +143,17 @@ class Connection(ABC):
             n = len(part)
             buf[offset : offset + n] = part
             offset += n
-        self.send_frame(buf)
+        self.send_owned_frame(buf)
+
+    def send_owned_frame(self, frame: BytesAlike):
+        """Send an exclusively-owned frame buffer that the caller will not mutate or retain."""
+        self.send_frame(frame)
+
+    def supports_send_frame_parts(self) -> bool:
+        return type(self).send_frame_parts is not Connection.send_frame_parts
+
+    def get_send_stall_seconds(self) -> float:
+        return 0.0
 
     def register_frame_receiver(self, receiver: FrameReceiver):
         """Register frame receiver

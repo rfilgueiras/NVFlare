@@ -718,3 +718,41 @@ def test_stream_queue_key_rejects_boolean_stream_id():
     assert ConnManager._stream_queue_key({MessageHeaderKey.ORIGIN: "s1", StreamHeaderKey.STREAM_ID: True}) is None
     assert ConnManager._stream_queue_key({MessageHeaderKey.ORIGIN: "s1", StreamHeaderKey.STREAM_ID: False}) is None
     assert ConnManager._stream_queue_key({MessageHeaderKey.CHANNEL: STREAM_CHANNEL}) == (None, None)
+
+
+def test_drain_stream_frames_batches_up_to_limit_and_resubmits(monkeypatch):
+    from nvflare.fuel.f3.sfm.conn_manager import STREAM_DRAIN_BATCH_SIZE
+
+    manager = ConnManager(Endpoint("server"))
+    try:
+        sfm_conn = _register_connection(manager, "CN1")
+        stream_key = ("site-1", 7)
+        total = STREAM_DRAIN_BATCH_SIZE + 3
+        processed = []
+        submits = []
+
+        monkeypatch.setattr(
+            manager,
+            "process_frame_task",
+            lambda _c, frame, prefix=None, headers=None: processed.append(headers["seq"]),
+        )
+        monkeypatch.setattr(manager, "_submit_stream_drain", lambda _c, key: submits.append(key))
+
+        with sfm_conn.stream_lock:
+            from collections import deque
+
+            sfm_conn.stream_queues[stream_key] = deque((b"", None, {"seq": i}) for i in range(total))
+            sfm_conn.stream_dispatching.add(stream_key)
+
+        manager._drain_stream_frames(sfm_conn, stream_key)
+        assert processed == list(range(STREAM_DRAIN_BATCH_SIZE))
+        assert submits == [stream_key]
+
+        manager._drain_stream_frames(sfm_conn, stream_key)
+        assert processed == list(range(total))
+        assert submits == [stream_key]
+        with sfm_conn.stream_lock:
+            assert stream_key not in sfm_conn.stream_queues
+            assert stream_key not in sfm_conn.stream_dispatching
+    finally:
+        manager.stop()

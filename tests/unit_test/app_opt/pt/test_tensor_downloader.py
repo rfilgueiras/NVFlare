@@ -319,3 +319,24 @@ class TestTensorDownloadableBasic:
 
         assert TensorDownloadable(tensors=tensors, max_chunk_size=1024).max_cache_bytes == 4096
         assert TensorDownloadable(tensors=tensors, max_chunk_size=1024, max_cache_bytes=0).max_cache_bytes == 0
+
+
+class TestTensorConsumerSafetensors:
+    def test_consume_items_roundtrips_extended_safetensors_dtypes(self):
+        from safetensors.torch import save as save_tensors
+
+        tensors = {
+            "f32": torch.tensor([1.0, 2.0], dtype=torch.float32),
+            "c64": torch.tensor([1.0 + 2.0j], dtype=torch.complex64),
+        }
+        if hasattr(torch, "float8_e4m3fn"):
+            tensors["fp8"] = torch.tensor([1.0, 2.0], dtype=torch.float8_e4m3fn)
+        if hasattr(torch, "uint16"):
+            tensors["u16"] = torch.tensor([1, 65535], dtype=torch.uint16)
+
+        consumer = tensor_downloader.TensorConsumer(None, {})
+        loaded = consumer.consume_items([save_tensors(tensors)], None)
+        assert set(loaded.keys()) == set(tensors.keys())
+        for k, expected in tensors.items():
+            assert loaded[k].dtype == expected.dtype
+            assert torch.equal(loaded[k].view(torch.uint8), expected.view(torch.uint8))
