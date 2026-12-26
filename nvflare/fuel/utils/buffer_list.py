@@ -46,32 +46,45 @@ class BufferList:
         self.buf_list.append(buf)
 
     def read(self, start: int, end: int):
+        if start < 0:
+            raise ValueError(f"start must be non-negative, got {start}")
+        if end < start:
+            raise ValueError(f"end {end} must not be less than start {start}")
+        buf_list = self.buf_list
+        if not buf_list:
+            return None
 
         buffer = None
+        buf_view = None
         view_start = 0
         pos = 0
-        for view in self.buf_list:
+        try:
+            for view in buf_list:
+                view_end = view_start + len(view)
 
-            view_end = view_start + len(view)
+                if view_start <= start < view_end and end <= view_end:
+                    return view[start - view_start : end - view_start]
 
-            if view_start <= start < view_end and end <= view_end:
-                return view[start - view_start : end - view_start]
+                buf_start = start + pos
 
-            buf_start = start + pos
+                if buf_start < view_end:
+                    if buffer is None:
+                        buffer = bytearray(end - start)
+                        buf_view = memoryview(buffer)
 
-            if buf_start < view_end:
-                if not buffer:
-                    buffer = bytearray(end - start)
+                    remaining = min(end, view_end) - buf_start
+                    view_pos = buf_start - view_start
+                    src = view if isinstance(view, memoryview) else memoryview(view)
+                    buf_view[pos : pos + remaining] = src[view_pos : view_pos + remaining]
+                    pos += remaining
 
-                remaining = min(end, view_end) - buf_start
-                view_pos = buf_start - view_start
-                buffer[pos : pos + remaining] = view[view_pos : view_pos + remaining]
-                pos = pos + remaining
+                    if view_end >= end:
+                        break
 
-                if view_end >= end:
-                    break
-
-            view_start = view_end
+                view_start = view_end
+        finally:
+            if buf_view is not None:
+                buf_view.release()
 
         return buffer
 

@@ -18,9 +18,12 @@ Note: Deep copy protection is now handled at broadcast level in WFCommServer,
 not in ArrayDownloadable itself. These tests verify the Downloadable's basic behavior.
 """
 
-import numpy as np
+from io import BytesIO
 
-from nvflare.app_common.np.np_downloader import ArrayDownloadable
+import numpy as np
+import pytest
+
+from nvflare.app_common.np.np_downloader import _NPZ_MAGICS, ArrayConsumer, ArrayDownloadable
 
 
 class TestArrayDownloadableBasic:
@@ -68,3 +71,59 @@ class TestArrayDownloadableBasic:
 
         # Downloadable IS affected (this is expected - protection is at broadcast level)
         assert downloadable.base_obj["model"][0] == 999.0
+
+    def test_uses_configured_max_cache_bytes_when_omitted(self, monkeypatch):
+        from nvflare.fuel.f3.comm_config import CommConfigurator
+
+        monkeypatch.setattr(CommConfigurator, "get_streaming_max_cache_bytes", lambda self, default=None: 2048)
+        arrays = {"model": np.array([1.0, 2.0])}
+
+        assert ArrayDownloadable(arrays=arrays, max_chunk_size=1024).max_cache_bytes == 2048
+        assert ArrayDownloadable(arrays=arrays, max_chunk_size=1024, max_cache_bytes=0).max_cache_bytes == 0
+
+
+class TestArrayDownloadableSafetensors:
+    @pytest.mark.parametrize(
+        "key,arr,expect_npz",
+        [
+            ("f32", np.array([1.0, 2.5, -3.0], dtype=np.float32), False),
+            ("i64", np.array([[1, 2], [3, 4]], dtype=np.int64), False),
+            ("bool", np.array([True, False, True], dtype=np.bool_), False),
+            ("slice", np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2], False),
+            ("neg_stride", np.arange(10, dtype=np.float32)[::-1], False),
+            ("fortran", np.asfortranarray(np.arange(6, dtype=np.float32).reshape(2, 3)), False),
+            ("complex64", np.array([1 + 2j, 3 - 4j], dtype=np.complex64), False),
+            ("empty", np.empty((0, 4), dtype=np.float32), False),
+            ("big_endian", np.array([1.0, 2.5, -3.0], dtype=">f4"), True),
+            ("scalar0d", np.array(3.14, dtype=np.float32), True),
+            ("str", np.array(["foo", "bar"]), True),
+            ("structured", np.array([(1, 2.0)], dtype=[("x", "i4"), ("y", "f4")]), True),
+            ("complex128", np.array([1 + 2j, 3 + 4j], dtype=np.complex128), True),
+        ],
+    )
+    def test_round_trip_and_format_selection(self, key, arr, expect_npz):
+        downloadable = ArrayDownloadable({key: arr}, max_chunk_size=1024)
+        payload = downloadable.produce_item(0)
+        assert payload.startswith(_NPZ_MAGICS) is expect_npz
+
+        consumer = ArrayConsumer(None, {})
+        restored = consumer.consume_items([payload], None)
+        assert key in restored
+        assert restored[key].dtype == arr.dtype
+        assert restored[key].shape == arr.shape
+        assert np.array_equal(restored[key], arr)
+
+    def test_object_dtype_rejected_without_pickle(self):
+        downloadable = ArrayDownloadable({"obj": np.array([{"a": 1}], dtype=object)}, max_chunk_size=1024)
+        with pytest.raises(ValueError, match="allow_pickle=False"):
+            downloadable.produce_item(0)
+
+    def test_legacy_npz_backward_compatibility(self):
+        arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        stream = BytesIO()
+        np.savez(stream, allow_pickle=False, w=arr)
+
+        consumer = ArrayConsumer(None, {})
+        restored = consumer.consume_items([stream.getvalue()], None)
+        assert np.array_equal(restored["w"], arr)
+        assert restored["w"].dtype == arr.dtype

@@ -139,3 +139,44 @@ class TestDatum:
 
         assert list(receiver.iterdir()) == [first_path]
         assert first_path.read_bytes() == source.read_bytes()
+
+    def test_lobs_streams_file_datum_in_bounded_chunks(self, isolated_fobs, tmp_path, monkeypatch):
+        import io
+
+        source = tmp_path / "large.dat"
+        data = b"a" * (10 * 1024 * 1024)
+        source.write_bytes(data)
+        receiver = tmp_path / "receiver"
+        receiver.mkdir()
+        monkeypatch.setattr(lobs, "get_datum_dir", lambda: receiver)
+
+        payload = fobs.dumps({"file": Datum.file_datum(str(source))})
+        read_sizes = []
+
+        class RecordingBytesIO(io.BytesIO):
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return super().read(size)
+
+        loaded = lobs.load_from_stream(RecordingBytesIO(payload))
+        assert max(read_sizes) <= lobs.MAX_BYTES_PER_READ
+        assert Path(loaded["file"].value).read_bytes() == data
+
+    def test_lobs_cleans_up_first_file_datum_when_second_datum_fails(self, isolated_fobs, tmp_path, monkeypatch):
+        import io
+
+        first_src = tmp_path / "first.dat"
+        first_src.write_bytes(b"first file payload")
+        second_src = tmp_path / "second.dat"
+        second_src.write_bytes(b"second file payload")
+        receiver = tmp_path / "receiver"
+        receiver.mkdir()
+        monkeypatch.setattr(lobs, "get_datum_dir", lambda: receiver)
+
+        payload = fobs.dumps({"first": Datum.file_datum(str(first_src)), "second": Datum.file_datum(str(second_src))})
+        truncated = payload[:-5]
+
+        with pytest.raises(RuntimeError):
+            lobs.load_from_stream(io.BytesIO(truncated))
+
+        assert list(receiver.iterdir()) == []

@@ -30,7 +30,7 @@ from nvflare.apis.signal import Signal
 from nvflare.apis.workspace import Workspace
 from nvflare.fuel.utils import fobs
 from nvflare.fuel.utils.fobs.datum import Datum, DatumManager, DatumRef
-from nvflare.fuel.utils.fobs.decomposer import Decomposer, DictDecomposer, Externalizer, Internalizer
+from nvflare.fuel.utils.fobs.decomposer import Decomposer, DictDecomposer
 
 
 # The __init__ initializes logger so generic decomposers can't be used
@@ -65,14 +65,12 @@ class DXODecomposer(Decomposer):
         return DXO
 
     def decompose(self, target: DXO, datum_manager=None) -> Any:
-        externalizer = Externalizer(datum_manager)
-        return (target.data_kind, externalizer.externalize(target.meta), externalizer.externalize(target.data))
+        return (target.data_kind, target.meta, target.data)
 
     def recompose(self, data: Any, datum_manager=None) -> DXO:
         assert isinstance(data, tuple)
         dk, m, d = data
-        internalizer = Internalizer(datum_manager)
-        return DXO(data_kind=dk, meta=internalizer.internalize(m), data=internalizer.internalize(d))
+        return DXO(data_kind=dk, meta=m, data=d)
 
 
 def register():

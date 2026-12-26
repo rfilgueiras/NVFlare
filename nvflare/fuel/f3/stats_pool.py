@@ -14,9 +14,11 @@
 
 import csv
 import json
+import math
 import sys
 import threading
 import time
+from bisect import bisect_right
 from typing import List, Tuple, Union
 
 _KEY_MAX = "max"
@@ -151,13 +153,18 @@ class HistPool(StatsPool):
         if len(marks) < 2:
             raise ValueError(f"marks must have at least two numbers but got {len(marks)}")
 
+        for mark in marks:
+            if not isinstance(mark, int) and not math.isfinite(mark):
+                raise ValueError(f"marks must contain finite values, but got {marks}")
         for i in range(1, len(marks)):
-            if marks[i] <= marks[i - 1]:
+            if not (marks[i] > marks[i - 1]):
                 raise ValueError(f"marks must contain increasing values, but got {marks}")
 
         # A range is defined: left <= N < right  [...)
         # [..., M1) [M1, M2) [M2, M3) [M3, ...)
         m = sys.float_info.max
+        self._max_float = m
+        self._marks = tuple(marks)
         self.ranges = [(-m, marks[0])]
         self.range_names = [f"<{marks[0]}"]
         for i in range(len(marks) - 1):
@@ -165,22 +172,22 @@ class HistPool(StatsPool):
             self.range_names.append(f"{marks[i]}-{marks[i + 1]}")
         self.ranges.append((marks[-1], m))
         self.range_names.append(f">={marks[-1]}")
+        self._num_ranges = len(self.ranges)
 
     def record_value(self, category: str, value: float):
         with self.update_lock:
             bins = self.cat_bins.get(category)
             if bins is None:
-                bins = [None for _ in range(len(self.ranges))]
+                bins = [None] * self._num_ranges
                 self.cat_bins[category] = bins
 
-            for i in range(len(self.ranges)):
-                r = self.ranges[i]
-                if r[0] <= value < r[1]:
-                    b = bins[i]
-                    if not b:
-                        b = _Bin()
-                        bins[i] = b
-                    b.record_value(value)
+            if -self._max_float <= value < self._max_float:
+                idx = bisect_right(self._marks, value)
+                b = bins[idx]
+                if b is None:
+                    b = _Bin()
+                    bins[idx] = b
+                b.record_value(value)
 
             if self.record_writer:
                 self.record_writer.write(pool_name=self.name, category=category, value=value, report_time=time.time())

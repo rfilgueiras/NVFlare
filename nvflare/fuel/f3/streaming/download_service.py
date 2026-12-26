@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional, Tuple
 from nvflare.apis.fl_constant import SystemConfigs
 from nvflare.apis.signal import Signal
 from nvflare.fuel.f3.cellnet.cell import Cell
-from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, ReturnCode
+from nvflare.fuel.f3.cellnet.defs import MessageHeaderKey, MessagePropKey, ReturnCode
 from nvflare.fuel.f3.cellnet.fqcn import FQCN
 from nvflare.fuel.f3.cellnet.utils import make_reply, new_cell_message
 from nvflare.fuel.f3.message import Message
@@ -50,7 +50,35 @@ from nvflare.security.logging import secure_format_exception
 
 OBJ_DOWNLOADER_CHANNEL = "download_service__"
 OBJ_DOWNLOADER_TOPIC = "download_service__download"
+BLOB_GRANT_TOPIC = "download_service__blob_grant"
 SOURCE_FAILURE_TOPIC = "download_service__source_failure"
+_CHUNK_EXTERNALIZE_THRESHOLD = 64 * 1024
+
+
+def get_http_driver_for_cell(cell: Cell, listener: bool = False):
+    """Return an AioHttpDriver attached to a Cell's external listener or backbone connector, if any."""
+    if cell is None:
+        return None
+    try:
+        from nvflare.fuel.f3.drivers.aio_http_driver import AioHttpDriver
+
+        core = getattr(cell, "core_cell", cell)
+        connectors = core.communicator.conn_manager.connectors
+        candidates = []
+        if listener:
+            candidates.extend(core.ext_listeners.values())
+        else:
+            if getattr(core, "bb_ext_connector", None) is not None:
+                candidates.append(core.bb_ext_connector)
+        for conn_data in candidates:
+            info = connectors.get(conn_data.handle)
+            if info is not None and isinstance(info.driver, AioHttpDriver):
+                if not listener or info.driver.app is not None:
+                    return info.driver
+    except Exception:
+        return None
+    return None
+
 
 _DOWNLOAD_GRANT_SEPARATOR = "~nvf1~"
 _DOWNLOAD_GRANT_PATTERN = re.compile(r"[A-Za-z0-9_-]{32}")
@@ -79,6 +107,8 @@ def make_download_grant(ref_id: str) -> _DownloadGrant:
 _SOURCE_FAILURE_TTL = 1800.0
 _MAX_SOURCE_FAILURE_REFS = 256
 _MAX_SOURCE_FAILURE_TOMBSTONES = 4096
+_MAX_FINISHED_REFS = 4096
+_MAX_TX_OUTCOMES = 4096
 _SOURCE_FAILURE_NOTIFY_TIMEOUT = 3.0
 _SOURCE_FAILURE_NOTIFY_TOTAL_TIMEOUT = 10.0
 _SOURCE_FAILURE_NOTIFY_ATTEMPTS = 4
@@ -318,6 +348,10 @@ class _Ref:
         # producer-served terminal statuses awaiting the receiver's confirmation; only
         # finalized (confirmed or legacy-served) statuses live in receiver_statuses
         self._pending_confirms = {}
+        self._pending_confirm_bytes = {}
+        self._http_blobs = {}
+        self._http_gen = {}
+        self._http_bytes_counted = set()
         # unconditional per-receiver liveness: receiver -> last activity timestamp,
         # updated on every request regardless of whether a progress_cb is configured -- so a
         # live receiver can no longer mask a stalled one behind the tx-wide last_active_time
@@ -327,6 +361,69 @@ class _Ref:
         self._receiver_progress = {}
         self._terminal_progress_state = None
         self._progress_lock = threading.Lock()
+
+    def begin_http_blob_slot(
+        self, receiver: str, total_bytes: int, expect_confirm: bool
+    ) -> Tuple[Optional[int], Optional[str]]:
+        old = None
+        confirm_nonce = None
+        with self._progress_lock:
+            if receiver in self.receiver_statuses:
+                return None, None
+            if expect_confirm:
+                confirm_nonce = uuid.uuid4().hex
+                self._pending_confirms[receiver] = (DownloadStatus.FAILED, confirm_nonce)
+                self._pending_confirm_bytes[receiver] = total_bytes
+            else:
+                self._pending_confirm_bytes.pop(receiver, None)
+            gen = self._http_gen.get(receiver, 0) + 1
+            self._http_gen[receiver] = gen
+            old = self._http_blobs.get(receiver)
+            self._http_blobs[receiver] = (gen, None, None)
+        if old is not None and old[1] is not None and old[2] is not None:
+            _invoke_cb_safely(self.tx.logger, f"release HTTP blob {old[2]}", old[1].release_blob, old[2])
+        return gen, confirm_nonce
+
+    def attach_http_blob(self, receiver: str, gen: int, driver: Any, blob_id: str) -> bool:
+        with self._progress_lock:
+            cur = self._http_blobs.get(receiver)
+            if cur is None or cur[0] != gen:
+                return False
+            self._http_blobs[receiver] = (gen, driver, blob_id)
+            return True
+
+    def abort_http_blob_slot(self, receiver: str, gen: int, confirm_nonce: Optional[str]) -> None:
+        with self._progress_lock:
+            cur = self._http_blobs.get(receiver)
+            if cur is not None and cur[0] == gen:
+                self._http_blobs.pop(receiver, None)
+            if confirm_nonce is not None:
+                pending = self._pending_confirms.get(receiver)
+                if pending is not None and pending[1] == confirm_nonce:
+                    self._pending_confirms.pop(receiver, None)
+                    self._pending_confirm_bytes.pop(receiver, None)
+
+    def finish_http_blob(self, receiver: str, gen: int, ok: bool, total_bytes: int) -> Tuple[bool, bool]:
+        should_count = False
+        with self._progress_lock:
+            cur = self._http_blobs.get(receiver)
+            if cur is None or cur[0] != gen:
+                return False, False
+            self._http_blobs.pop(receiver, None)
+            if ok and receiver not in self._http_bytes_counted:
+                self._http_bytes_counted.add(receiver)
+                should_count = True
+        if should_count:
+            self.tx.add_total_bytes(total_bytes)
+        return True, should_count
+
+    def release_http_blobs(self) -> None:
+        with self._progress_lock:
+            blobs = list(self._http_blobs.values())
+            self._http_blobs.clear()
+        for _gen, driver, blob_id in blobs:
+            if driver is not None and blob_id is not None:
+                _invoke_cb_safely(self.tx.logger, f"release HTTP blob {blob_id}", driver.release_blob, blob_id)
 
     def mark_active(self):
         self.tx.mark_active()
@@ -418,6 +515,8 @@ class _Ref:
         pending serve for the same receiver.
         """
         if not expect_confirm:
+            with self._progress_lock:
+                self._pending_confirm_bytes.pop(to_receiver, None)
             self.obj_downloaded(to_receiver, status)
             return None
         nonce = uuid.uuid4().hex
@@ -426,6 +525,7 @@ class _Ref:
                 # already finalized -- a late duplicate serve must not resurrect a provisional
                 return None
             self._pending_confirms[to_receiver] = (status, nonce)
+            self._pending_confirm_bytes.pop(to_receiver, None)
         return nonce
 
     def obj_confirmed(self, to_receiver: str, status: str, nonce: Optional[str]) -> bool:
@@ -442,7 +542,8 @@ class _Ref:
             return False
         accepted = self._finalize_receiver(to_receiver, status, require_pending=True, nonce=nonce)
         if accepted:
-            # the receiver's truth is the terminal progress state for this receiver
+            with self._progress_lock:
+                bytes_delta = self._pending_confirm_bytes.pop(to_receiver, 0)
             self.emit_progress(
                 receiver_id=to_receiver,
                 state=(
@@ -450,6 +551,7 @@ class _Ref:
                     if status == DownloadStatus.SUCCESS
                     else TransferProgressState.FAILED
                 ),
+                bytes_delta=bytes_delta if status == DownloadStatus.SUCCESS else 0,
                 force=True,
             )
         return accepted
@@ -738,6 +840,7 @@ class _Transaction:
         min_receivers: Optional[int] = None,
         receiver_acquire_timeout: Optional[float] = None,
         receiver_idle_timeout: Optional[float] = None,
+        cell: Optional[Cell] = None,
     ):
         """Constructor of the transaction object.
 
@@ -755,6 +858,7 @@ class _Transaction:
         else:
             self.tid = "T" + str(uuid.uuid4())
         self.timeout = timeout
+        self.cell_ref = weakref.ref(cell) if cell is not None else None
         self.logger = get_obj_logger(self)
 
         # Expected receiver identities authorize requests, enable the acquire
@@ -1056,6 +1160,7 @@ class _Transaction:
             # in the verdict or the callbacks can pin the sources in memory; each
             # release is guarded so one raising release() cannot skip its siblings
             for ref in refs:
+                _invoke_cb_safely(self.logger, f"release HTTP blobs of ref for tx {self.tid}", ref.release_http_blobs)
                 _invoke_cb_safely(self.logger, f"release of {type(ref.obj)} for tx {self.tid}", ref.obj.release)
 
             # PHASE: recording -- runs last and cannot raise: the fallback is direct
@@ -1230,6 +1335,11 @@ class DownloadService:
                     channel=OBJ_DOWNLOADER_CHANNEL,
                     topic=OBJ_DOWNLOADER_TOPIC,
                     cb=cls._handle_download,
+                )
+                cell.register_request_cb(
+                    channel=OBJ_DOWNLOADER_CHANNEL,
+                    topic=BLOB_GRANT_TOPIC,
+                    cb=cls._handle_blob_grant,
                 )
                 cell.register_request_cb(
                     channel=OBJ_DOWNLOADER_CHANNEL,
@@ -1410,6 +1520,7 @@ class DownloadService:
             min_receivers=min_receivers,
             receiver_acquire_timeout=receiver_acquire_timeout,
             receiver_idle_timeout=receiver_idle_timeout,
+            cell=cell,
         )
         # tx_ids are ATTEMPT-SCOPED and single-use while known: a retry is a NEW
         # transaction with a new id (the stable cross-attempt identity is the
@@ -1619,7 +1730,10 @@ class DownloadService:
             cls._ref_table.pop(r.rid, None)
             if tombstone_finished_refs:
                 with r._progress_lock:
+                    cls._finished_refs.pop(r.rid, None)
                     cls._finished_refs[r.rid] = _FinishedRef(dict(r.receiver_statuses), dict(r._terminal_states), now)
+                while len(cls._finished_refs) > _MAX_FINISHED_REFS:
+                    cls._finished_refs.pop(next(iter(cls._finished_refs)))
             else:
                 cls._finished_refs.pop(r.rid, None)
 
@@ -1671,7 +1785,10 @@ class DownloadService:
             # receipt becomes queryable, not when the verdict was computed -- a slow
             # settlement must not record a receipt that is already expired
             outcome = dataclasses.replace(outcome, timestamp=time.time())
+            cls._tx_outcomes.pop(outcome.tx_id, None)
             cls._tx_outcomes[outcome.tx_id] = outcome
+            while len(cls._tx_outcomes) > _MAX_TX_OUTCOMES:
+                cls._tx_outcomes.pop(next(iter(cls._tx_outcomes)))
             # resolve the awaitable facade: waiters are TransferWaiter objects (no user code
             # runs in _resolve), so setting them under the lock is safe and race-free
             for waiter in cls._tx_waiters.pop(outcome.tx_id, ()):
@@ -1860,7 +1977,7 @@ class DownloadService:
                 # no CONFIRM_EXPECTED on data chunks: the receiver only consumes it from the
                 # terminal reply (confirms are sent only after terminal serves), so advertising
                 # per chunk would be dead weight on the hottest wire message
-                return make_reply(
+                reply = make_reply(
                     ReturnCode.OK,
                     body={
                         _PropKey.STATUS: rc,
@@ -1869,6 +1986,8 @@ class DownloadService:
                         _PropKey.CANCEL_CAPABLE: True,
                     },
                 )
+                reply.set_prop(MessagePropKey.FOBS_MAX_VALUE_SIZE, _CHUNK_EXTERNALIZE_THRESHOLD)
+                return reply
 
         finally:
             ref.tx.end_op()
@@ -1906,6 +2025,112 @@ class DownloadService:
         if accepted:
             cls._finish_transaction_if_complete(ref.tx)
         return make_reply(ReturnCode.OK)
+
+    @classmethod
+    def _handle_blob_grant(cls, request: Message) -> Message:
+        from nvflare.fuel.f3.drivers.aio_http_driver import BLOB_PATH, MAX_BLOB_PARTS
+
+        requester = request.get_header(MessageHeaderKey.ORIGIN)
+        payload = request.payload
+        if not isinstance(payload, dict):
+            return make_reply(ReturnCode.INVALID_REQUEST)
+        rid = payload.get(_PropKey.REF_ID)
+        if not isinstance(rid, str) or not rid or not isinstance(requester, str) or not requester:
+            return make_reply(ReturnCode.INVALID_REQUEST)
+        num_parts = payload.get("parts", 1)
+        if not isinstance(num_parts, int) or isinstance(num_parts, bool) or not (1 <= num_parts <= MAX_BLOB_PARTS):
+            return make_reply(ReturnCode.INVALID_REQUEST)
+
+        with cls._tx_lock:
+            ref = cls._ref_table.get(rid)
+            if ref is not None and not ref.tx.permits_receiver(requester):
+                return make_reply(ReturnCode.INVALID_REQUEST)
+            if ref is not None and not ref.tx.begin_op():
+                ref = None
+        if ref is None:
+            return make_reply(ReturnCode.INVALID_REQUEST)
+
+        try:
+            assert isinstance(ref, _Ref)
+            if ref.snapshot_receiver_statuses().get(requester) == DownloadStatus.SUCCESS:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            tx = ref.tx
+            cell = tx.cell_ref() if tx.cell_ref is not None else None
+            driver = get_http_driver_for_cell(cell, listener=True)
+            builder = getattr(ref.obj, "build_http_blob", None)
+            if driver is None or builder is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            blob = builder()
+            if blob is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+            segments, total_bytes, keep_alive = blob
+
+            ref.mark_active()
+            ref.mark_receiver_active(requester)
+            ref.emit_progress(receiver_id=requester, state=TransferProgressState.ACTIVE)
+
+            expect_confirm = bool(payload.get(_PropKey.CONFIRM_CAPABLE)) and _receiver_confirm_enabled()
+            gen, confirm_nonce = ref.begin_http_blob_slot(requester, total_bytes, expect_confirm)
+            if gen is None:
+                return make_reply(ReturnCode.OK, body={"supported": False})
+
+            def _on_done(ok: bool) -> None:
+                is_active, _counted = ref.finish_http_blob(requester, gen, ok, total_bytes)
+                if not is_active:
+                    return
+                if expect_confirm:
+                    if ok:
+                        return
+                    if ref.obj_confirmed(requester, DownloadStatus.FAILED, confirm_nonce):
+                        cls._finish_transaction_if_complete(tx)
+                    return
+                ref.obj_served(
+                    requester,
+                    status=DownloadStatus.SUCCESS if ok else DownloadStatus.FAILED,
+                    expect_confirm=False,
+                )
+                ref.emit_progress(
+                    receiver_id=requester,
+                    state=TransferProgressState.COMPLETED if ok else TransferProgressState.FAILED,
+                    bytes_delta=total_bytes if ok else 0,
+                    force=True,
+                )
+                cls._finish_transaction_if_complete(tx)
+
+            ttl = min(max(30.0, float(tx.timeout)), 600.0)
+            try:
+                blob_id, grant = driver.register_blob(
+                    segments=segments,
+                    total_bytes=total_bytes,
+                    ttl=ttl,
+                    num_parts=num_parts,
+                    on_done=_on_done,
+                    keep_alive=keep_alive,
+                )
+            except Exception as ex:
+                ref.abort_http_blob_slot(requester, gen, confirm_nonce)
+                cls._logger.warning(f"failed to register HTTP blob grant: {secure_format_exception(ex)}")
+                return make_reply(ReturnCode.OK, body={"supported": False})
+
+            if not ref.attach_http_blob(requester, gen, driver, blob_id):
+                _invoke_cb_safely(cls._logger, f"release stale HTTP blob {blob_id}", driver.release_blob, blob_id)
+                return make_reply(ReturnCode.OK, body={"supported": False})
+
+            body = {
+                "supported": True,
+                "blob_id": blob_id,
+                "grant": grant,
+                "total_bytes": total_bytes,
+                "parts": num_parts,
+                "path": f"/{BLOB_PATH}",
+            }
+            if expect_confirm:
+                body[_PropKey.CONFIRM_EXPECTED] = True
+                body[_PropKey.CONFIRM_NONCE] = confirm_nonce
+
+            return make_reply(ReturnCode.OK, body=body)
+        finally:
+            ref.tx.end_op()
 
     @classmethod
     def _handle_cancel(cls, rid: str, requester: str) -> Message:
@@ -1954,64 +2179,81 @@ class DownloadService:
     @classmethod
     def _monitor_tx(cls):
         while True:
-            now = time.time()
+            try:
+                now = time.time()
 
-            # Per-receiver budget enforcement runs OUTSIDE _tx_lock: finalizing a
-            # budget-failed receiver fires user callbacks (downloaded_to_one/all), which must
-            # never run under the global lock. A budget failure recorded here flips
-            # is_finished() so the classification pass below resolves the tx immediately.
-            with cls._tx_lock:
-                budget_txs = [tx for tx in cls._tx_table.values() if tx.has_receiver_budgets]
-            for tx in budget_txs:
+                # Per-receiver budget enforcement runs OUTSIDE _tx_lock: finalizing a
+                # budget-failed receiver fires user callbacks (downloaded_to_one/all), which must
+                # never run under the global lock. A budget failure recorded here flips
+                # is_finished() so the classification pass below resolves the tx immediately.
                 with cls._tx_lock:
-                    # dead or settling tx: skip (begin_op makes the table check binding)
-                    live = cls._tx_table.get(tx.tid) is tx and tx.begin_op()
-                if not live:
-                    continue
+                    budget_txs = [tx for tx in cls._tx_table.values() if tx.has_receiver_budgets]
+                for tx in budget_txs:
+                    with cls._tx_lock:
+                        # dead or settling tx: skip (begin_op makes the table check binding)
+                        live = cls._tx_table.get(tx.tid) is tx and tx.begin_op()
+                    if not live:
+                        continue
+                    try:
+                        tx.enforce_receiver_budgets(now)
+                    except Exception as ex:
+                        cls._logger.error(
+                            f"error enforcing receiver budgets for tx {tx.tid}: {secure_format_exception(ex)}"
+                        )
+                    finally:
+                        tx.end_op()
+
+                expired_tx = []
+                finished_tx = []
+                with cls._tx_lock:
+                    for tid, tx in cls._tx_table.items():
+                        assert isinstance(tx, _Transaction)
+
+                        # check whether all refs are done
+                        if tx.is_finished():
+                            finished_tx.append(tx)
+                        elif now - tx.last_active_time > tx.timeout:
+                            expired_tx.append(tx)
+
+                    for tx in expired_tx:
+                        assert isinstance(tx, _Transaction)
+                        cls._delete_tx(tx)
+
+                    for tx in finished_tx:
+                        cls._delete_tx(tx, tombstone_finished_refs=True)
+
+                    try:
+                        cls._expire_finished_refs(now)
+                    except Exception as ex:
+                        if cls._logger:
+                            cls._logger.error(f"error expiring finished refs: {secure_format_exception(ex)}")
+
                 try:
-                    tx.enforce_receiver_budgets(now)
+                    cls._expire_outcomes(now)
                 except Exception as ex:
-                    cls._logger.error(
-                        f"error enforcing receiver budgets for tx {tx.tid}: {secure_format_exception(ex)}"
-                    )
-                finally:
-                    tx.end_op()
+                    if cls._logger:
+                        cls._logger.error(f"error expiring transaction outcomes: {secure_format_exception(ex)}")
 
-            expired_tx = []
-            finished_tx = []
-            with cls._tx_lock:
-                for tid, tx in cls._tx_table.items():
-                    assert isinstance(tx, _Transaction)
+                try:
+                    cls._reap_termination_markers()
+                except Exception as ex:
+                    if cls._logger:
+                        cls._logger.error(f"error reaping termination markers: {secure_format_exception(ex)}")
 
-                    # check whether all refs are done
-                    if tx.is_finished():
-                        finished_tx.append(tx)
-                    elif now - tx.last_active_time > tx.timeout:
-                        expired_tx.append(tx)
-
-                for tx in expired_tx:
-                    assert isinstance(tx, _Transaction)
-                    cls._delete_tx(tx)
-
-                for tx in finished_tx:
-                    cls._delete_tx(tx, tombstone_finished_refs=True)
-
-                cls._expire_finished_refs(now)
-
-            cls._expire_outcomes(now)
-            cls._reap_termination_markers()
-
-            for tx in expired_tx:
-                tx.transaction_done(
-                    TransactionDoneStatus.TIMEOUT, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                )
-                cls._sync_termination_marker(tx)
-
-            for tx in finished_tx:
-                tx.transaction_done(
-                    TransactionDoneStatus.FINISHED, on_outcome=functools.partial(cls._record_outcome, tx=tx)
-                )
-                cls._sync_termination_marker(tx)
+                for done_status, txs in (
+                    (TransactionDoneStatus.TIMEOUT, expired_tx),
+                    (TransactionDoneStatus.FINISHED, finished_tx),
+                ):
+                    for tx in txs:
+                        try:
+                            tx.transaction_done(done_status, on_outcome=functools.partial(cls._record_outcome, tx=tx))
+                            cls._sync_termination_marker(tx)
+                        except Exception as ex:
+                            if cls._logger:
+                                cls._logger.error(f"error settling tx {tx.tid}: {secure_format_exception(ex)}")
+            except Exception as ex:
+                if cls._logger:
+                    cls._logger.error(f"error in transaction monitor tick: {secure_format_exception(ex)}")
 
             time.sleep(5.0)
 

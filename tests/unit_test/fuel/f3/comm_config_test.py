@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -33,6 +35,27 @@ def configurator(monkeypatch):
 
 def test_streaming_max_blob_size_defaults_to_four_gib(configurator):
     assert configurator.get_streaming_max_blob_size() == 4 * 1024 * 1024 * 1024
+
+
+def test_streaming_max_cache_bytes_defaults_to_none(configurator, monkeypatch):
+    monkeypatch.delenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", raising=False)
+    assert configurator.get_streaming_max_cache_bytes() is None
+
+
+def test_streaming_max_cache_bytes_reads_site_config_and_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", raising=False)
+    (tmp_path / "comm_config.json").write_text('{"streaming_max_cache_bytes": 1024}')
+    ConfigService.reset()
+    CommConfigurator.reload_from_dir(str(tmp_path))
+    try:
+        assert CommConfigurator().get_streaming_max_cache_bytes() == 1024
+        monkeypatch.setenv("NVFLARE_STREAMING_MAX_CACHE_BYTES", "2048")
+        ConfigService.reset()
+        CommConfigurator.reset()
+        assert CommConfigurator().get_streaming_max_cache_bytes() == 2048
+    finally:
+        ConfigService.reset()
+        CommConfigurator.reset()
 
 
 @pytest.mark.parametrize("initial", [None, 17])
@@ -111,3 +134,25 @@ def test_tls_verify_hostname_reads_the_site_setting(tmp_path, configured):
     finally:
         ConfigService.reset()
         CommConfigurator.reset()
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("nvflare.fuel.f3.comm_config", "nvflare.fuel.f3.drivers.net_utils"),
+        ("nvflare.fuel.f3.drivers.net_utils", "nvflare.fuel.f3.comm_config"),
+    ],
+)
+def test_comm_config_and_net_utils_import_in_either_order(first, second):
+    script = (
+        f"import {first} as a, {second} as b; "
+        "from nvflare.fuel.f3.drivers import driver_params, net_utils; "
+        "from nvflare.fuel.f3 import comm_config; "
+        "assert net_utils.MAX_FRAME_SIZE == driver_params.MAX_FRAME_SIZE; "
+        "assert net_utils.MAX_HEADER_SIZE == driver_params.MAX_HEADER_SIZE; "
+        "assert net_utils.MAX_PAYLOAD_SIZE == driver_params.MAX_PAYLOAD_SIZE; "
+        "assert comm_config.MAX_PAYLOAD_SIZE == driver_params.MAX_PAYLOAD_SIZE; "
+        "assert comm_config.DEFAULT_MAX_MSG_SIZE == driver_params.MAX_PAYLOAD_SIZE"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

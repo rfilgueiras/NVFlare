@@ -16,14 +16,16 @@ import queue
 
 from nvflare.fuel.utils.log_utils import get_obj_logger
 
+DEFAULT_MAX_QUEUE_SIZE = 128
+
 
 class QueueClosed(Exception):
     pass
 
 
 class QQ:
-    def __init__(self):
-        self.q = queue.Queue()
+    def __init__(self, maxsize: int = DEFAULT_MAX_QUEUE_SIZE):
+        self.q = queue.Queue(maxsize=maxsize)
         self.closed = False
         self.logger = get_obj_logger(self)
 
@@ -31,9 +33,13 @@ class QQ:
         self.closed = True
 
     def append(self, i):
-        if self.closed:
-            raise QueueClosed("queue stopped")
-        self.q.put_nowait(i)
+        while not self.closed:
+            try:
+                self.q.put(i, block=True, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+        raise QueueClosed("queue stopped")
 
     def __iter__(self):
         return self

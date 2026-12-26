@@ -793,3 +793,41 @@ def test_disk_resolution_tracks_only_file_owners(tmp_path, monkeypatch, kinds):
         item.cleanup()
     if "torch" in kinds:
         assert not scratch.exists()
+
+
+def test_config_get_int_var_called_at_most_once_per_100_tensor_dump(isolated_fobs, monkeypatch):
+    import torch
+
+    from nvflare.app_opt.pt.decomposers import TensorDecomposer
+    from nvflare.fuel.utils.config_service import ConfigService
+
+    fobs.register(TensorDecomposer)
+    calls = []
+    orig_get_int_var = ConfigService.get_int_var
+
+    def spy_get_int_var(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("name"))
+        return orig_get_int_var(*args, **kwargs)
+
+    monkeypatch.setattr(ConfigService, "get_int_var", spy_get_int_var)
+
+    tensors = {f"w.{i}": torch.zeros(4, dtype=torch.float32) for i in range(100)}
+    fobs.dumps(tensors, fobs_ctx={"native": True})
+    assert len(calls) <= 1
+
+    class FakeCell:
+        def get_fqcn(self):
+            return "site-1"
+
+    class FakeDownloader:
+        def add_object(self, _obj):
+            return "ref-1"
+
+    calls.clear()
+    monkeypatch.setattr(ViaDownloaderDecomposer, "_create_downloader", lambda self, ctx, **kw: FakeDownloader())
+    monkeypatch.setattr(ViaDownloaderDecomposer, "_finalize_download_tx", lambda self, mgr: None)
+    fobs.dumps(tensors, fobs_ctx={fobs.FOBSContextKey.CELL: FakeCell()})
+    assert len(calls) == 1
+
+    fobs.dumps(tensors, fobs_ctx={fobs.FOBSContextKey.CELL: FakeCell()})
+    assert len(calls) == 2

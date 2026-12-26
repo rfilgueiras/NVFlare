@@ -14,7 +14,7 @@
 import os
 from typing import Optional
 
-from nvflare.fuel.f3.drivers.net_utils import MAX_PAYLOAD_SIZE
+from nvflare.fuel.f3.drivers.driver_params import MAX_PAYLOAD_SIZE
 from nvflare.fuel.utils.config_service import ENV_VAR_PREFIX, ConfigService
 
 _comm_config_files = ["comm_config.json", "comm_config.json.default"]
@@ -49,6 +49,7 @@ class VarName:
     HEARTBEAT_INTERVAL = "heartbeat_interval"
     USE_AIO_GRPC_VAR_NAME = "use_aio_grpc"
     STREAMING_CHUNK_SIZE = "streaming_chunk_size"
+    STREAMING_MAX_CACHE_BYTES = "streaming_max_cache_bytes"
     STREAMING_MAX_BLOB_SIZE = "streaming_max_blob_size"
     STREAMING_ACK_WAIT = "streaming_ack_wait"
     STREAMING_WINDOW_SIZE = "streaming_window_size"
@@ -68,6 +69,8 @@ class VarName:
     SFM_RECEIVE_IDLE_TIMEOUT = "sfm_receive_idle_timeout"
     TCP_NO_DELAY = "tcp_no_delay"
     TLS_VERIFY_HOSTNAME = "tls_verify_hostname"
+    TENSOR_HTTP_BLOB_STREAM = "tensor_http_blob_stream"
+    TENSOR_HTTP_BLOB_PARTS = "tensor_http_blob_parts"
 
 
 def read_tls_verify_hostname(
@@ -154,6 +157,9 @@ class CommConfigurator:
     def get_streaming_chunk_size(self, default):
         return ConfigService.get_int_var(VarName.STREAMING_CHUNK_SIZE, self.config, default=default)
 
+    def get_streaming_max_cache_bytes(self, default=None):
+        return ConfigService.get_int_var(VarName.STREAMING_MAX_CACHE_BYTES, self.config, default=default)
+
     def get_streaming_max_blob_size(self):
         return ConfigService.get_int_var(
             VarName.STREAMING_MAX_BLOB_SIZE, self.config, default=DEFAULT_STREAMING_MAX_BLOB_SIZE
@@ -212,6 +218,12 @@ class CommConfigurator:
 
     def get_tls_verify_hostname(self, default=False):
         return read_tls_verify_hostname(self.config, default)
+
+    def get_tensor_http_blob_stream(self, default=True):
+        return ConfigService.get_bool_var(VarName.TENSOR_HTTP_BLOB_STREAM, self.config, default=default)
+
+    def get_tensor_http_blob_parts(self, default=1):
+        return ConfigService.get_int_var(VarName.TENSOR_HTTP_BLOB_PARTS, self.config, default=default)
 
     def get_int_var(self, name: str, default=None):
         return ConfigService.get_int_var(name, self.config, default=default)

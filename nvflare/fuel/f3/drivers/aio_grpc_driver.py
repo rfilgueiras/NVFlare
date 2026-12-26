@@ -26,7 +26,7 @@ from nvflare.fuel.f3.comm_config import CommConfigurator
 from nvflare.fuel.f3.comm_config_utils import requires_secure_connection
 from nvflare.fuel.f3.comm_error import CommError
 from nvflare.fuel.f3.connection import BytesAlike, Connection
-from nvflare.fuel.f3.drivers.aio_context import AioContext
+from nvflare.fuel.f3.drivers.aio_context import AioContext, run_coro_backpressure
 from nvflare.fuel.f3.drivers.driver import ConnectorInfo
 from nvflare.fuel.f3.drivers.grpc.streamer_pb2_grpc import (
     StreamerServicer,
@@ -124,11 +124,13 @@ class AioStreamSession(Connection):
                 self.channel = None
 
     def send_frame(self, frame: BytesAlike):
+        if self.closing:
+            return
         try:
             AioStreamSession.seq_num += 1
             seq = AioStreamSession.seq_num
             f = Frame(seq=seq, data=bytes(frame))
-            self.aio_ctx.run_coro(self.oq.put(f))
+            run_coro_backpressure(self.aio_ctx, self.oq.put(f), lambda: self.closing)
         except Exception as ex:
             self.logger.debug(f"exception send_frame: {self}: {secure_format_exception(ex)}")
             if not self.closing:

@@ -310,3 +310,12 @@ class TestTensorDownloadableBasic:
         ref = safetensors_refs(str(tmp_path / "model.safetensors"))["w"]
         with pytest.raises(ValueError, match="tensor streaming"):
             TensorDecomposer().native_decompose(ref)
+
+    def test_uses_configured_max_cache_bytes_when_omitted(self, monkeypatch):
+        from nvflare.fuel.f3.comm_config import CommConfigurator
+
+        monkeypatch.setattr(CommConfigurator, "get_streaming_max_cache_bytes", lambda self, default=None: 4096)
+        tensors = {"w": torch.ones(1)}
+
+        assert TensorDownloadable(tensors=tensors, max_chunk_size=1024).max_cache_bytes == 4096
+        assert TensorDownloadable(tensors=tensors, max_chunk_size=1024, max_cache_bytes=0).max_cache_bytes == 0
